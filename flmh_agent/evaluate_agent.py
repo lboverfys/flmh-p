@@ -153,20 +153,23 @@ def usage_fields(usage: Any) -> dict:
 class MeasuredGateway(ModelGatewayClient):
     """会话的 HTTP client 持有真实用户凭据。每个对照臂单独记录每次出站尝试。"""
 
-    def __init__(self, settings: Settings, client: httpx.AsyncClient, provider: str, model: str):
+    def __init__(self, settings: Settings, client: httpx.AsyncClient, provider: str, model: str,
+                 max_tokens: int = MAX_TOKENS):
         super().__init__(settings, client)
         self.provider = provider
         self.model = model
+        self.max_tokens = max_tokens
         self.calls: list[dict] = []
         self.phase = "plan"
 
     async def complete(self, *, purpose: str, messages: Sequence[Mapping[str, str]],
-                       temperature: float = 0.0, max_tokens: int = MAX_TOKENS,
+                       temperature: float = 0.0, max_tokens: int | None = None,
                        response_format: str = "json_object") -> dict[str, Any]:
-        if (purpose, temperature, max_tokens, response_format) != (PURPOSE, 0.0, MAX_TOKENS, "json_object"):
+        effective_max_tokens = self.max_tokens if max_tokens is None else max_tokens
+        if (purpose, temperature, effective_max_tokens, response_format) != (PURPOSE, 0.0, self.max_tokens, "json_object"):
             raise EvalError("模型调用参数与本轮对照配置不一致")
         payload = {"purpose": purpose, "messages": [dict(m) for m in messages], "temperature": temperature,
-                   "maxTokens": max_tokens, "responseFormat": response_format}
+                   "maxTokens": effective_max_tokens, "responseFormat": response_format}
         call = {"phase": self.phase, "messages": payload["messages"], "pinned_response": False,
                 "status": "error", **usage_fields(None)}
         self.calls.append(call)
@@ -195,7 +198,7 @@ class MeasuredGateway(ModelGatewayClient):
 
     async def ask(self, phase: str, instruction: str, payload: dict) -> dict:
         self.phase = phase
-        response = await self.complete(purpose=PURPOSE, messages=[
+        response = await self.complete(purpose=PURPOSE, max_tokens=self.max_tokens, messages=[
             {"role": "system", "content": instruction}, {"role": "user", "content": compact(payload)}])
         value = json.loads(response["content"])
         if not isinstance(value, dict):
@@ -631,12 +634,17 @@ def load_cases(directory: Path, suite: str, selected: set[str]) -> tuple[dict, l
 
 
 async def evaluate(args: argparse.Namespace) -> int:
+    max_tokens = getattr(args, "max_tokens", MAX_TOKENS)
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or not (128 <= max_tokens <= 16384):
+        raise ValueError("--max-tokens 必须在 128 到 16384 之间")
     cases, catalog, hashes = load_cases(args.data_dir, args.suite, set(args.case))
     token = os.environ.get("AGENT_EVAL_BEARER_TOKEN", "").strip()
     if not token:
         raise ValueError("请提供当前用户的 AGENT_EVAL_BEARER_TOKEN（只填 token 值）")
     keys = ("MODEL_GATEWAY_URL", "MODEL_GATEWAY_API_KEY", "REQUEST_TIMEOUT_SECONDS")
-    settings = Settings.from_env({k: os.environ[k] for k in keys if k in os.environ})
+    env = {k: os.environ[k] for k in keys if k in os.environ}
+    env["AGENT_PLANNER_MAX_TOKENS"] = str(max_tokens)
+    settings = Settings.from_env(env)
     headers = {"Authorization": "Bearer " + token, "X-Client-Id": "flmh-agent"}
     if settings.model_gateway_api_key:
         headers["X-Service-Key"] = settings.model_gateway_api_key
@@ -650,7 +658,7 @@ async def evaluate(args: argparse.Namespace) -> int:
 
             emit({"kind": "metadata", "format_version": 1, "started_utc": datetime.now(timezone.utc).isoformat(),
                   "endpoint": ENDPOINT, "expected_sources": sorted(REMOTE_MODEL_SOURCES), "provider": args.provider,
-                  "model": args.model, "purpose": PURPOSE, "temperature": 0.0, "max_tokens": MAX_TOKENS,
+                  "model": args.model, "purpose": PURPOSE, "temperature": 0.0, "max_tokens": max_tokens,
                   "response_format": "json_object", "tool_source": "LOCAL_EVALUATION_FIXTURE", "tool_limit": TOOL_LIMIT, "extended_tool_limit": 6,
                   "history_size": HISTORY_SIZE, "history_unit": args.history_unit, "history_chars": args.history_chars,
                   "dataset_sha256": hashes, "cases": {s: [c.id for c in items] for s, items in cases.items()}})
@@ -661,7 +669,7 @@ async def evaluate(args: argparse.Namespace) -> int:
                 for index, case in enumerate(items):
                     arms = ARMS[suite] if index % 2 == 0 else reversed(ARMS[suite])
                     for arm in arms:
-                        gateway = MeasuredGateway(settings, client, args.provider, args.model)
+                        gateway = MeasuredGateway(settings, client, args.provider, args.model, max_tokens=max_tokens)
                         record = await measure(case, arm, gateway, catalog, args.history_unit, args.history_chars)
                         record.update(suite=suite, request=case.request if isinstance(case, Task) else [turn.user for turn in case.turns])
                         emit(record)
@@ -684,9 +692,12 @@ def main() -> int:
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
     parser.add_argument("--history-unit", choices=("message", "turn"), default="message")
     parser.add_argument("--history-chars", type=int, default=HISTORY_CHARS, help="保留最近历史的字符数")
+    parser.add_argument("--max-tokens", type=int, default=MAX_TOKENS, help="两侧共用的单次模型最大输出 token 数（默认 2048，范围 128-16384）")
     args = parser.parse_args()
     if args.history_chars < 1:
         parser.error("--history-chars 必须为正整数")
+    if not (128 <= args.max_tokens <= 16384):
+        parser.error("--max-tokens 必须在 128 到 16384 之间")
     try:
         return asyncio.run(evaluate(args))
     except (ValueError, OSError, httpx.InvalidURL) as exc:

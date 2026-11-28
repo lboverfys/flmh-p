@@ -12,7 +12,7 @@ import httpx
 
 from flmh_agent.config import Settings
 from flmh_agent.evaluate_agent import (
-    DATA_DIR, ENDPOINT, HISTORY_CHARS, MAX_TOKENS, PURPOSE, Dialogue, MeasuredGateway,
+    DATA_DIR, ENDPOINT, HISTORY_CHARS, MAX_TOKENS, PURPOSE, Dialogue, EvalError, MeasuredGateway,
     evaluate, history_window, load_cases, measure, summarize, usage_fields,
 )
 
@@ -313,3 +313,38 @@ class AgentEvaluationTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(FileExistsError):
                 await evaluate(args)
             self.assertEqual(path.read_text(encoding="utf-8"), saved)
+
+    async def test_custom_max_tokens_propagates_consistently_across_arms(self):
+        task = self.samples["single-price"]
+        query = task.checks[0].query.model_dump(exclude_unset=True)
+        final = {"answer": {"US": task.checks[0].ids}}
+        seen_max_tokens = []
+        replies = iter([reply(plan([query])), reply(final), reply({"query": query}), reply(final)])
+
+        def handler(request):
+            payload = json.loads(request.content)
+            seen_max_tokens.append(payload["maxTokens"])
+            return httpx.Response(200, json=next(replies))
+
+        real_client = httpx.AsyncClient
+
+        def client(**kwargs):
+            return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "AGENT_EVAL_BEARER_TOKEN": "unit-user-token", "MODEL_GATEWAY_API_KEY": "unit-service-key",
+            "MODEL_GATEWAY_URL": "http://evaluation.test"}, clear=True), patch.object(httpx, "AsyncClient", client):
+            path = Path(tmp) / "run-8192.jsonl"
+            args = argparse.Namespace(data_dir=DATA_DIR, suite="planning", case=[task.id], output=path,
+                                      model="unit-model", provider="unit", history_unit="message",
+                                      history_chars=HISTORY_CHARS, max_tokens=8192)
+            self.assertEqual(await evaluate(args), 0)
+            records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(records[0]["max_tokens"], 8192)
+            self.assertEqual(seen_max_tokens, [8192, 8192, 8192, 8192])
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, json=reply({}))),
+                                     base_url="http://evaluation.test") as http_client:
+            gateway = MeasuredGateway(Settings(), http_client, "unit", "unit-model", max_tokens=8192)
+            with self.assertRaises(EvalError):
+                await gateway.complete(purpose=PURPOSE, messages=[{"role": "user", "content": "x"}], max_tokens=2048)
