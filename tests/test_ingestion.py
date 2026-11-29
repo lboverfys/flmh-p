@@ -3,7 +3,7 @@ import json
 
 import httpx
 
-from flmh_agent.application.ingestion import KnowledgeIngestion
+from flmh_agent.application.ingestion import KnowledgeIngestion, chunk_document
 from flmh_agent.application.workflow import build_workflow
 from flmh_agent.adapters.outbound.bge_http import BgeM3HttpAdapter, ElasticsearchHybridStore
 from flmh_agent.config import Settings
@@ -11,6 +11,32 @@ from flmh_agent.domain.planning import RuleBasedPlanner
 
 
 class IngestionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_trailing_whitespace_child_is_omitted_before_embedding(self):
+        text = "正文" * 65 + "\n"
+        (parent, children), = list(chunk_document("manual", "v1", "fixture:manual", text,
+                                                  child_size=200, child_stride=130))
+        self.assertEqual([child.chunk_id for child in children], [f"{parent.chunk_id}-c0"])
+        self.assertTrue(all(child.text.strip() for child in children))
+        self.assertEqual(children[0].text, text)
+
+        async def handler(request):
+            payload = json.loads(request.content)
+            self.assertEqual(payload["input"], [text])
+            return httpx.Response(200, json={"data": [{"denseVector": [0.1, 0.2], "sparseVector": {"token": 0.3}}]})
+
+        settings = Settings(bge_m3_url="https://fixture/encode", embedding_dimension=2)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            vectors = await BgeM3HttpAdapter(settings, client).encode_many([child.text for child in children])
+        self.assertEqual(len(vectors), 1)
+
+    async def test_blank_middle_windows_are_omitted_without_renumbering_children(self):
+        text = "a" * 100 + " " * 200 + "b"
+        (parent, children), = list(chunk_document("manual", "v1", "fixture:manual", text,
+                                                  child_size=100, child_stride=80))
+        self.assertEqual([child.chunk_id for child in children],
+                         [f"{parent.chunk_id}-c0", f"{parent.chunk_id}-c1", f"{parent.chunk_id}-c3"])
+        self.assertTrue(all(child.text.strip() for child in children))
+
     async def test_unconfigured_dimension_prevents_embedding_and_index_writes(self):
         calls = []
         async def handler(request):

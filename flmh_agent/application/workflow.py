@@ -75,8 +75,12 @@ def build_workflow(
         _validate_plan_content(plan)
         effective = dict(overrides)
         if plan.queries:
-            effective.setdefault("region", plan.queries[0].region)
-            effective.setdefault("product", plan.queries[0].keyword)
+            first_region = next((query.region for query in plan.queries if query.region), None)
+            first_keyword = next((query.keyword for query in plan.queries if query.keyword), None)
+            if first_region is not None:
+                effective.setdefault("region", first_region)
+            if first_keyword is not None:
+                effective.setdefault("product", first_keyword)
         if plan.product_history_id is not None:
             effective.setdefault("product", plan.product_history_id)
         if plan.product_detail_id is not None:
@@ -609,9 +613,9 @@ def _media_specification(state: AgentState) -> dict[str, Any]:
 def selected_query_region(state: AgentState) -> str:
     queries = state["plan"]["queries"]
     for query, result in zip(queries, state.get("product_results", [])):
-        if state["selected_product"] in _extract_products(result):
+        if state["selected_product"] in _extract_products(result) and query.get("region"):
             return query["region"]
-    return queries[0]["region"]  # Older checkpoints may retain only the selected product.
+    return next((query["region"] for query in queries if query.get("region")), None) or state.get("slot_values", {}).get("region") or "ID"
 
 
 def _validate_media_revision_quote(quote: Mapping[str, Any], origin: Mapping[str, Any], request: Mapping[str, Any]) -> None:
@@ -798,7 +802,11 @@ def upgrade_slot_checkpoint(state: AgentState) -> AgentState:
         "budget_max": plan.get("budget_max"),
     }
     if queries:
-        inferred.update(region=queries[0]["region"], product=queries[0].get("keyword"))
+        first_region = next((query.get("region") for query in queries if query.get("region")), None)
+        first_keyword = next((query.get("keyword") for query in queries if query.get("keyword")), None)
+        if first_region is not None:
+            inferred["region"] = first_region
+        inferred["product"] = first_keyword
     else:
         inferred["product"] = plan.get("product_history_id") or plan.get("product_detail_id") or plan.get("product_daily_id")
     slots = normalize_slots({**inferred, **saved})

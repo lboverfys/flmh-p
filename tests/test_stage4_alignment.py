@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from langgraph.checkpoint.memory import InMemorySaver
 from starlette.testclient import TestClient
+from pydantic import ValidationError
 
 from flmh_agent.adapters.outbound.bge_http import ElasticsearchHybridStore
 from flmh_agent.adapters.outbound.coordination import InMemoryRunCoordinator
@@ -24,6 +25,7 @@ from flmh_agent.evaluate_agent import FixtureTools, load_cases, score_nodes
 from flmh_agent.config import Settings
 from flmh_agent.domain.planning import RuleBasedPlanner
 from flmh_agent.domain.slots import invalidated_conclusions
+from flmh_agent.application.workflow import selected_query_region, upgrade_slot_checkpoint
 from identity_support import FixtureIdentityVerifier, IdentityTestCase
 
 
@@ -287,6 +289,67 @@ class Stage4AlignmentTests(IdentityTestCase):
                 field = "product_id" if "product_id" in event["arguments"] else "region"
                 event["arguments"][field] = "wrong-upstream-product"
                 self.assertFalse(score_nodes(task, answer, tools, queries)["correct"])
+
+    async def test_trend_and_creator_queries_allow_missing_region_without_losing_dag_offsets(self):
+        trend = ProductQuery.model_validate({"tool_kind": "product_trend", "product_id": "us-cup",
+                                             "trend_days": 30, "query_id": "trend"})
+        creators = ProductQuery.model_validate({"tool_kind": "product_creators", "product_id_from_query": "catalog",
+                                                "depends_on": ["catalog"], "query_id": "creators"})
+        with self.assertRaises(ValidationError):
+            ProductQuery.model_validate({"tool_kind": "product_search", "keyword": "旅行杯"})
+        with self.assertRaises(ValidationError):
+            ProductQuery.model_validate({"tool_kind": "product_ranking", "ranking_limit": 1})
+
+        plan = AgentPlan.model_validate({"summary": "按商品 ID 查询趋势和达人", "queries": [
+            {"region": "US", "tool_kind": "product_search", "keyword": "旅行保温杯", "query_id": "catalog"},
+            trend.model_dump(), creators.model_dump()], "create_content": False, "content_type": "",
+            "source": "MODEL_GATEWAY"})
+        self.assertIsNone(plan.queries[1].region)
+        self.assertIsNone(plan.queries[2].region)
+
+        directory = Path(__file__).resolve().parents[1] / "examples" / "agent-evaluation"
+        suites, catalog, _ = load_cases(directory, "planning_dag_extended", set())
+        task = next(case for case in suites["planning_dag_extended"] if case.id == "us-cup-trend-and-creators-parallel")
+        queries = [target.query for target in task.checks]
+        trend_target = next(i for i, target in enumerate(task.checks) if target.query.tool_kind == "product_trend")
+        queries[trend_target] = ProductQuery.model_validate({
+            **queries[trend_target].model_dump(), "region": None, "depends_on": [],
+            "product_id": "us-cup", "product_id_from_query": None,
+        })
+        creator_target = next(i for i, target in enumerate(task.checks) if target.query.tool_kind == "product_creators")
+        queries[creator_target] = ProductQuery.model_validate({**queries[creator_target].model_dump(), "region": None})
+        dag = AgentPlan.model_validate({"summary": "核对无 region 的 DAG 节点", "queries": [q.model_dump() for q in queries],
+                                        "create_content": False, "content_type": "", "source": "MODEL_GATEWAY"})
+        static_task = task.model_copy(update={
+            "checks": [target.model_copy(update={"query": query}) for target, query in zip(task.checks, queries, strict=True)],
+            "expected_batches": [["q_catalog", "q_trend"], ["q_creators"]],
+        })
+        tools = FixtureTools(catalog)
+        tools.track_nodes = True
+        await tools.execute(dag.queries)
+        answer = {target.query.query_id: target.ids for target in static_task.checks}
+        self.assertTrue(score_nodes(static_task, answer, tools, dag.queries)["correct"])
+        self.assertEqual(tools.observations()[1]["arguments"]["product_id"], "us-cup")
+        self.assertEqual(tools.observations()[2]["arguments"]["product_id"], "us-cup")
+
+        self.app.planner.plan = AsyncMock(return_value=dag)
+        result = await self.app.start("regionless-dag", {"user_request": task.request})
+        self.assertEqual(result["slotValues"]["region"], "US")
+        self.assertEqual(result["executionBatches"], [["q_catalog", "q_trend"], ["q_creators"]])
+        self.assertIsNone(result["plan"]["queries"][1]["region"])
+        self.assertIsNone(result["plan"]["queries"][2]["region"])
+
+        selected = {"id": "selected"}
+        state = {"plan": {"queries": [{"tool_kind": "product_trend"}, {"tool_kind": "product_search", "region": "CA"}]},
+                 "selected_product": selected, "product_results": [{"products": [selected]}, {}], "slot_values": {"region": "GB"}}
+        self.assertEqual(selected_query_region(state), "CA")
+        self.assertEqual(selected_query_region({**state, "plan": {"queries": [{"tool_kind": "product_trend"}]},
+                                                "product_results": [{"products": [selected]}]}), "GB")
+        upgraded = upgrade_slot_checkpoint({"user_request": "查询", "plan": {"queries": [
+            {"tool_kind": "product_trend", "product_id": "us-cup"},
+            {"tool_kind": "product_search", "region": "CA", "keyword": "旅行杯"}]}})
+        self.assertEqual(upgraded["slot_values"]["region"], "CA")
+        self.assertEqual(upgraded["slot_values"]["product"], "旅行杯")
 
     async def test_budget_language_and_corpus_have_independent_reuse_boundaries(self):
         self.app.planner.plan = AsyncMock(return_value=AgentPlan(

@@ -9,10 +9,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+from pydantic import ValidationError
 
 from flmh_agent.config import Settings
+from flmh_agent.domain.models import ProductQuery
 from flmh_agent.evaluate_agent import (
-    DATA_DIR, ENDPOINT, HISTORY_CHARS, MAX_TOKENS, PURPOSE, Dialogue, EvalError, MeasuredGateway,
+    DATA_DIR, ENDPOINT, HISTORY_CHARS, MAX_TOKENS, MEMORY_PROMPT, PURPOSE, REACT_PROMPT, Dialogue, EvalError, MeasuredGateway,
     evaluate, history_window, load_cases, measure, summarize, usage_fields,
 )
 
@@ -73,6 +75,51 @@ class AgentEvaluationTests(unittest.IsolatedAsyncioTestCase):
                 controls.add(d.id)
         self.assertGreaterEqual(len(hidden), 8)
         self.assertTrue({"budget-is-not-price", "multi-market-handoff"} <= controls)
+
+    async def test_react_prompts_require_flat_query_objects_and_reject_wrappers(self):
+        self.assertIn("扁平对象", REACT_PROMPT)
+        self.assertIn('"tool"', REACT_PROMPT)
+        self.assertIn('"arguments"', REACT_PROMPT)
+        self.assertIn('{"query":{"tool_kind":"product_search","region":"US","keyword":"露营灯"}}', REACT_PROMPT)
+        with self.assertRaises(ValidationError) as raised:
+            ProductQuery.model_validate({"tool": "product_search", "arguments": {"region": "US"}})
+        self.assertIn("extra_forbidden", {error["type"] for error in raised.exception.errors()})
+
+        suites, _, _ = load_cases(DATA_DIR, "planning_dag_extended", set())
+        task = next(case for case in suites["planning_dag_extended"] if case.id == "us-cup-trend-and-creators-parallel")
+        final = {"answer": {target.query.query_id: target.ids for target in task.checks}}
+        _, requests = await self.play(task, "react", [reply(final)])
+        prompt = requests[0]["messages"][0]["content"]
+        for text in ("扁平对象", "tool_kind", "product_id", "trend_days", "creator_limit", "query_id",
+                     '"tool"', '"arguments"', '"depends_on"', '"product_id_from_query"', "target_language", "knowledge_query"):
+            self.assertIn(text, prompt)
+        self.assertIn('{"query":{"tool_kind":"product_trend"', prompt)
+
+    async def test_memory_language_prompt_uses_region_subtag_examples_only_for_labeled_suite(self):
+        async def capture_prompt(dialogue):
+            requests = []
+
+            def handler(request):
+                requests.append(request)
+                return httpx.Response(200, json=reply({"updates": {"target_language": "id-ID"},
+                                                       "constraints": {"target_language": "id-ID"}}))
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://evaluation.test") as client:
+                gateway = MeasuredGateway(Settings(), client, "unit", "unit-model")
+                result = await measure(dialogue, "slots", gateway, self.catalog, "message", HISTORY_CHARS)
+            self.assertEqual(result["status"], "completed")
+            return json.loads(requests[0].content)["messages"][0]["content"]
+
+        language = Dialogue.model_validate({"id": "language-prompt", "turns": [
+            {"user": "请记住我使用印尼语。", "assistant": "已记录。", "check": {"target_language": "id-ID"}}]})
+        regular = Dialogue.model_validate({"id": "regular-memory-prompt", "turns": [
+            {"user": "商品是露营灯。", "assistant": "已记录。", "check": {"product": "露营灯"}}]})
+        language_prompt = await capture_prompt(language)
+        regular_prompt = await capture_prompt(regular)
+        self.assertIn("五个", language_prompt)
+        self.assertIn("id-ID", language_prompt)
+        self.assertIn("th-TH", language_prompt)
+        self.assertEqual(regular_prompt, MEMORY_PROMPT)
 
     def test_planning_fixture_has_market_breadth_and_dependency_chains(self):
         cases, catalog, _ = load_cases(DATA_DIR, "planning", set())

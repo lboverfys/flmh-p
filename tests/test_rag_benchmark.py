@@ -231,6 +231,8 @@ class BenchmarkStoreTests(unittest.IsolatedAsyncioTestCase):
 
         def respond(request):
             if request.url.path.endswith("/_pit") and request.method == "POST":
+                self.assertIn("keep_alive", request.url.params)
+                self.assertNotIn("allow_partial_search_results", request.url.params)
                 return httpx.Response(200, json={"id": "unit-pit"})
             if request.url.path == "/_msearch":
                 bodies = [json.loads(line) for line in request.content.splitlines()[1::2]]

@@ -24,6 +24,7 @@ class RagV3CorpusTests(unittest.TestCase):
         self.assertEqual(len(corpus.documents), 10)
         self.assertGreaterEqual(len(corpus.parents), 300)
         self.assertGreaterEqual(len(corpus.children), 500)
+        self.assertTrue(all(child.text.strip() for child, _ in corpus.children.values()))
 
         review = Review.model_validate_json((V3_DIR / "candidates.json").read_text(encoding="utf-8"))
         self.assertEqual(review.dataset, "flmh-radar-ops-v3")
@@ -48,6 +49,34 @@ class RagV3CorpusTests(unittest.TestCase):
         ]
         chunk_ids = {row["id"] for row in rows}
         self.assertEqual(chunk_ids, set(corpus.parents) | set(corpus.children))
+
+    def test_blank_child_windows_keep_physical_offsets_and_skip_blank_parents(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source_path = root / "docs" / "blank-windows.md"
+            source_path.parent.mkdir(parents=True)
+            text = "A" * 100 + " " * 200 + "B" * 2700 + " " * 3000 + "Z\n"
+            source_path.write_bytes(text.encode("utf-8"))
+            manifest_path = root / "sources.json"
+            manifest_path.write_text(json.dumps({
+                "dataset": "blank-window-test",
+                "revision": "0" * 40,
+                "child_size": 100,
+                "child_stride": 80,
+                "documents": [{"id": "blank-windows", "path": "docs/blank-windows.md",
+                               "sha256": sha256(text), "sections": [[1, 1]]}],
+            }), encoding="utf-8")
+
+            corpus = load_corpus(root, manifest_path)
+            document = corpus.documents["blank-windows"]
+            self.assertEqual([parent.chunk_id.rsplit("-p", 1)[1] for parent, _ in document.groups], ["0", "2"])
+            self.assertTrue(all(child.text.strip() for child, _ in corpus.children.values()))
+            first_parent, first_children = document.groups[0]
+            self.assertNotIn(f"{first_parent.chunk_id}-c2", {child.chunk_id for child in first_children})
+            self.assertEqual(corpus.children[f"{first_parent.chunk_id}-c3"][1], 240)
+            second_parent, second_children = document.groups[1]
+            self.assertEqual(second_parent.chunk_id.rsplit("-p", 1)[1], "2")
+            self.assertEqual(corpus.children[second_children[0].chunk_id][1], 6000)
 
     def test_questions_do_not_reveal_titles_and_cross_section_evidence_is_required(self):
         corpus = load_corpus(ROOT, V3_DIR / "sources.json")

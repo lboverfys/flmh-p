@@ -68,6 +68,10 @@ class AdapterTests(IdentityTestCase):
         body = json.loads(requests[0].content)
         self.assertEqual(body["purpose"], "agent_plan")
         self.assertEqual(body["responseFormat"], "json_object")
+        system_prompt = body["messages"][0]["content"]
+        self.assertIn("product_search 与 product_ranking 必须提供两位大写 region", system_prompt)
+        self.assertIn("product_trend 与 product_creators", system_prompt)
+        self.assertIn("region 可省略", system_prompt)
 
     async def test_bge_m3_validates_dense_sparse_response(self):
         async def handler(request):

@@ -25,10 +25,18 @@ def chunk_document(document_id: str, version: str, source_ref: str, text: str, *
     prefix = hashlib.sha256(f"{document_id}\n{version}".encode()).hexdigest()[:32]
     for parent_index, offset in enumerate(range(0, len(text), PARENT_SIZE), start=parent_start):
         parent_text = text[offset:offset + PARENT_SIZE]
+        if not parent_text.strip():
+            continue
         parent = Chunk(f"{prefix}-p{parent_index}", "", parent_text, source_ref=source_ref, document_id=document_id, version=version)
-        children = [Chunk(f"{parent.chunk_id}-c{index}", parent.chunk_id, parent_text[start:start + child_size],
-                          source_ref=source_ref, document_id=document_id, version=version)
-                    for index, start in enumerate(range(0, len(parent_text), child_stride))]
+        children = []
+        for index, start in enumerate(range(0, len(parent_text), child_stride)):
+            if index > 0 and not parent_text[start:].strip():
+                break
+            piece = parent_text[start:start + child_size]
+            if not piece.strip():
+                continue
+            children.append(Chunk(f"{parent.chunk_id}-c{index}", parent.chunk_id, piece,
+                                  source_ref=source_ref, document_id=document_id, version=version))
         yield parent, children
 
 

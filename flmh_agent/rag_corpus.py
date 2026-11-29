@@ -147,21 +147,25 @@ def load_corpus(root: Path, manifest_path: Path) -> Corpus:
         groups: list[tuple[Chunk, list[Chunk]]] = []
         selected = hashlib.sha256()
         previous = 0
+        next_parent_index = 0
         for first, last in source.sections:
             if not previous < first <= last <= len(lines):
                 raise ValueError(f"unordered or invalid line range {source.id}:{first}-{last}")
             previous = last
-            start = offsets[first - 1]
-            excerpt = text[start:offsets[last]]
+            section_start = offsets[first - 1]
+            excerpt = text[section_start:offsets[last]]
             selected.update(excerpt.encode("utf-8"))
             for parent, children in chunk_document(doc_id, version, f"{ref}#L{first}-L{last}", excerpt,
-                                                   parent_start=len(groups), child_size=child_size,
+                                                   parent_start=next_parent_index, child_size=child_size,
                                                    child_stride=child_stride):
+                parent_index = int(parent.chunk_id.rsplit("-p", 1)[1])
+                parent_offset = section_start + (parent_index - next_parent_index) * PARENT_SIZE
                 groups.append((parent, children))
                 corpus.parents[parent.chunk_id] = parent
-                for index, child in enumerate(children):
-                    corpus.children[child.chunk_id] = (child, start + index * child_stride)
-                start += len(parent.text)
+                for child in children:
+                    child_index = int(child.chunk_id.rsplit("-c", 1)[1])
+                    corpus.children[child.chunk_id] = (child, parent_offset + child_index * child_stride)
+            next_parent_index += (len(excerpt) + PARENT_SIZE - 1) // PARENT_SIZE
         corpus.documents[source.id] = Document(doc_id, ref, selected.hexdigest(), lines, offsets, groups)
     return corpus
 

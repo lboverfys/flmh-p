@@ -165,7 +165,7 @@ class ElasticsearchHybridStore:
     @asynccontextmanager
     async def _open_snapshot(self, target: str, *, keep_alive: str, allow_missing: bool):
         try:
-            opened = await self._request("POST", f"/{target}/_pit?keep_alive={keep_alive}&allow_partial_search_results=false")
+            opened = await self._request("POST", f"/{target}/_pit?keep_alive={keep_alive}")
         except httpx.HTTPStatusError as failure:
             if not allow_missing or failure.response.status_code != 404 or failure.response.json().get("error", {}).get("type") != "index_not_found_exception":
                 raise

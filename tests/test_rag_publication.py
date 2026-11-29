@@ -123,8 +123,11 @@ class KnowledgePublicationTests(unittest.IsolatedAsyncioTestCase):
             calls.append((request.method, request.url.path, body))
             if request.method == "POST" and request.url.path.endswith("/_pit"):
                 self.assertIn("knowledge-active-*", request.url.path)
+                self.assertIn("keep_alive", request.url.params)
+                self.assertNotIn("allow_partial_search_results", request.url.params)
                 return httpx.Response(200, json={"id": "snapshot-before-v2"})
             if request.url.path == "/_search":
+                self.assertEqual(request.url.params.get("allow_partial_search_results"), "false")
                 self.assertEqual(body["pit"]["id"], "snapshot-before-v2")
                 return httpx.Response(200, json={"hits": {"hits": [{"_id": "child-v1", "_index": "knowledge-doc-v1", "_source": {
                     "parent_id": "parent-v1", "text": "版本一", "document_id": "manual", "version": "v1"}}]}})
@@ -149,8 +152,11 @@ class KnowledgePublicationTests(unittest.IsolatedAsyncioTestCase):
         async def handler(request):
             calls.append((request.method, request.url.path))
             if request.method == "POST" and request.url.path.endswith("/_pit"):
+                self.assertIn("keep_alive", request.url.params)
+                self.assertNotIn("allow_partial_search_results", request.url.params)
                 return httpx.Response(200, json={"id": "snapshot"})
             if request.url.path == "/_search":
+                self.assertEqual(request.url.params.get("allow_partial_search_results"), "false")
                 return httpx.Response(503, json={"error": "search unavailable"})
             return httpx.Response(200, json={"succeeded": True})
 

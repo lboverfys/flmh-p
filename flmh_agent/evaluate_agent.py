@@ -41,7 +41,8 @@ TOOL_PROTOCOL = (
 )
 ANSWER_FORMAT = '最终答案为 {"answer":{"两位市场代码":["商品ID"]}}，所有 ID 均须来自相应查询。'
 REACT_PROMPT = (
-    TOOL_PROTOCOL + '每次仅返回一个 JSON 对象。需要观测时给 {"query":{实际查询参数}}，'
+    TOOL_PROTOCOL + '每次仅返回一个 JSON 对象。需要观测时只给 {"query":{...}}，query 必须是扁平对象，仅使用 region、keyword、category、max_price、ranking_limit、tool_kind 等已定义字段；'
+    '严禁添加 "tool"、"arguments"、"type" 等未定义键。示例 {"query":{"tool_kind":"product_search","region":"US","keyword":"露营灯"}}。'
     '每步只执行一条，绑定类目时从已返回的观测取值。最多可执行四条查询。' + ANSWER_FORMAT
 )
 MEMORY_PROMPT = (
@@ -403,7 +404,9 @@ async def run_planning(task: Task, arm: str, gateway: MeasuredGateway, tools: Fi
         raw = await gateway.ask("final", protocol + answer_format,
                                 {"request": task.request, "observations": tools.observations()})
     else:
-        prompt = (protocol + ' 每次仅返回一个 JSON 对象，单步用 {"query":{...}}，带 query_id 并使用实际商品编号。' + answer_format) if extended else REACT_PROMPT
+        prompt = (protocol + ' 每次仅返回一个 JSON 对象。中间观测步只能返回 {"query":{...}}，不得提前附带 target_language 或 knowledge_query；query 必须是扁平对象，仅使用 tool_kind、region、keyword、category、max_price、ranking_limit、product_id、trend_days、creator_limit、query_id。'
+                  '严禁嵌套 "tool"、"arguments"、"type"，也不得在单步查询中提交 "depends_on" 或 "product_id_from_query"；趋势/达人查询应从已返回观测填写实际 product_id。'
+                  '示例 {"query":{"tool_kind":"product_trend","query_id":"trend","product_id":"us-cup","trend_days":30}}。仅最终答案可附带 target_language 或 knowledge_query。' + answer_format) if extended else REACT_PROMPT
         for step in range(limit + 1):
             raw = await gateway.ask("react_decision", prompt,
                                     {"request": task.request, "observations": tools.observations()})
@@ -467,7 +470,7 @@ async def run_memory(dialogue: Dialogue, arm: str, gateway: MeasuredGateway, uni
             transcript, row["window"] = history_window(history, unit, char_limit)
             context = {"history": transcript}
         try:
-            prompt = MEMORY_PROMPT if not any(t.check and "target_language" in t.check.model_fields_set for t in dialogue.turns) else MEMORY_PROMPT.replace("四个", "五个") + " target_language 使用 BCP47 语种，撤销写 null。"
+            prompt = MEMORY_PROMPT if not any(t.check and "target_language" in t.check.model_fields_set for t in dialogue.turns) else MEMORY_PROMPT.replace("四个", "五个") + " target_language 使用完整 BCP-47 语种-地区标签（如 en-US、id-ID、th-TH、vi-VN、ms-MY、zh-CN），撤销写 null。"
             raw = await gateway.ask(f"turn_{index}", prompt, {"context": context, "user": turn.user})
             answer = MemoryAnswer.model_validate(raw)
             changes = answer.updates.model_dump(exclude_unset=True)

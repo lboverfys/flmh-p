@@ -35,7 +35,7 @@ class ProductDailyQuery(ProductLookupQuery):
 class ProductQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    region: str = Field(pattern=r"^[A-Z]{2}$")
+    region: str | None = Field(default=None, pattern=r"^[A-Z]{2}$")
     tool_kind: Literal["product_search", "product_ranking", "product_trend", "product_creators"] | None = None
     ranking_limit: int | None = Field(default=None, strict=True, ge=1, le=50)
     keyword: str | None = Field(default=None, min_length=1, max_length=80)
@@ -52,6 +52,8 @@ class ProductQuery(BaseModel):
     def model_post_init(self, __context: Any) -> None:
         if self.tool_kind is None:
             object.__setattr__(self, "tool_kind", "product_ranking" if self.ranking_limit is not None else "product_search")
+        if self.tool_kind in {"product_search", "product_ranking"} and self.region is None:
+            raise ValueError("region is required for product_search and product_ranking")
         if (self.tool_kind == "product_ranking") != (self.ranking_limit is not None):
             raise ValueError("ranking_limit is required exclusively for product_ranking")
         if self.ranking_limit is not None and any(
