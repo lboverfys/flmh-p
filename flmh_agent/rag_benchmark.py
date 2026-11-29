@@ -58,9 +58,11 @@ def prepare(corpus: Corpus, review: Review | None, destination: Path) -> None:
         with (stage / "chunks.jsonl").open("x", encoding="utf-8") as output:
             for key, document in corpus.documents.items():
                 for parent, children in document.groups:
+                    parent_start = corpus.parent_offsets.get(parent.chunk_id)
+                    if parent_start is None:
+                        parent_start = corpus.children[children[0].chunk_id][1]
                     for chunk in (parent, *children):
-                        first_child = chunk.chunk_id if chunk.parent_id else children[0].chunk_id
-                        start = corpus.children[first_child][1]
+                        start = corpus.children[chunk.chunk_id][1] if chunk.parent_id else parent_start
                         row = {"document": key, "document_id": document.document_id, "version": corpus.version,
                                "id": chunk.chunk_id, "parent_id": chunk.parent_id, "source_ref": chunk.source_ref,
                                "lines": [bisect_right(document.offsets, start),

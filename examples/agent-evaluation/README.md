@@ -4,7 +4,7 @@
 
 ## 手动运行
 
-1. 使用已就绪的 Java Model Gateway，在它的 `agent_plan` 路由上选定真实供应商和模型。Gemini 可经网关已有的 OpenAI 兼容适配器接入。准备该网关认可的用户 JWT，以及部署要求的服务密钥。每次响应都会核对 `source=OPENAI_COMPATIBLE` 和指定的 `provider/model`。这些标识来自网关，供应商内部的实际路由可结合其日志核对。
+1. 使用已就绪的 Java Model Gateway，在它的 `agent_plan` 路由上选定真实供应商和模型。Gemini 可经网关已有的 OpenAI 兼容适配器接入。准备该网关认可的用户 JWT，以及部署要求的服务密钥。每次响应都会核对 `source` 属于 `OPENAI_RESPONSES`、`OPENAI_COMPATIBLE` 或 `ANTHROPIC_MESSAGES` 及指定的 `provider/model`。这些标识来自网关，供应商内部的实际路由可结合其日志核对。
 2. 在 PowerShell 进入 Python 项目。以下命令使用项目已有解释器。输入 JWT 时只填令牌值。启用服务鉴权的网关还需在同一终端设置 `$env:MODEL_GATEWAY_API_KEY`。
 
    ```powershell
@@ -26,7 +26,7 @@
    & $py -B -m flmh_agent.evaluate_agent --case bound-category --provider $provider --model $model --output $report
    ```
 
-4. 要跑全部样本，使用新的结果文件。只跑其中一组时可加 `--suite planning` 或 `--suite memory`。可重复传 `--case` 选择多个样本。
+4. 要跑全部样本，使用新的结果文件。只跑其中一组时可加 `--suite planning` 或 `--suite memory`。可重复传 `--case` 选择多个样本。思考类模型可通过 `--max-tokens`（默认 `2048`，范围 `128–16384`，两臂同口径生效）放宽单次输出上限。
 
    ```powershell
    $report = Join-Path $dir ("all-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.jsonl')

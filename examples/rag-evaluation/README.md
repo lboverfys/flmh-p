@@ -2,7 +2,7 @@
 
 `operations-v2/` 是上一版待审语料：6 份固定版本的原文，140 个父块、191 个子块，108 道候选题。每题附原文短引、行号和父子块 ID；复核人留空，所有题均为 `pending`。默认命令仍兼容 64 题的 `operations-v1/`。本目录根部的三问 `SCRIPTED_FIXTURE` 仅演示计分，各版本候选题用于后续审核。
 
-`operations-v3/` 是面向跨境 TikTok 全链路运营扩展的待审语料：10 份本地专题运营手册（`examples/rag-evaluation/operations-v3/corpus/*.md`），基于 `child_size=200`、`child_stride=130` 原生切分为 **310 个父块、662 个子块**，并配套生成 **300 道 `pending` 待复核候选题**（每份手册 30 题，顶层 `reviewer` 留空，全部附带经 `rag_corpus` 校验的原文行号、唯一引文及父子块 ID）。与 v1/v2 一样，300 道 `pending` 候选题用于人工复核与后续独立实验，不作为未复核的基准成绩或实测排名。
+`operations-v3/` 是面向跨境 TikTok 全链路运营扩展的待审语料：10 份本地专题运营手册（`examples/rag-evaluation/operations-v3/corpus/*.md`），基于 `child_size=200`、`child_stride=130` 原生切分为 **310 个父块、661 个子块**，并配套生成 **300 道 `pending` 待复核候选题**（每份手册 30 题，顶层 `reviewer` 留空，全部附带经 `rag_corpus` 校验的原文行号、唯一引文及父子块 ID）。与 v1/v2 一样，300 道 `pending` 候选题用于人工复核与后续独立实验，不作为未复核的基准成绩或实测排名。
 
 v3 候选题采用卖家口语化问法。按章节标题去编号逐题检查，标题命中为 0；当前有 **16 道**必须联合命中多个父块的跨段题。300 道正向候选和 24 道无依据拒答候选均保持 `pending`、顶层 `reviewer` 留空，尚未形成可用于正式评分的人工冻结集。正式冻结正向集默认要求 300 道获批并逐题裁决。
 
@@ -48,7 +48,7 @@ Copy-Item "$v3/unanswerable-candidates.json" "$work/unanswerable-review.json"
 
 ### 2026-11-25 本地词法基线复测
 
-对同一份 310 父块 / 662 子块、300 题数据复测。纯 BM25 按现有中文/英文分词器计算子块 BM25，并以每个父块最高子块分数排序；另列 `LocalCorpusFallbackKnowledgeService` 的 BM25+词项余弦 RRF 融合结果，避免把融合排名误称为纯 BM25。
+对 2026-11-25 当时版本的 310 父块 / 662 子块（修复末尾空白子块前）、300 题数据复测。纯 BM25 按现有中文/英文分词器计算子块 BM25，并以每个父块最高子块分数排序；另列 `LocalCorpusFallbackKnowledgeService` 的 BM25+词项余弦 RRF 融合结果，避免把融合排名误称为纯 BM25。
 
 | 本地排名方式 | 阶段 | Hit@1 | Hit@5 | 全部必需父块 Hit@5 |
 | --- | --- | ---: | ---: | ---: |

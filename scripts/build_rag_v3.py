@@ -107,9 +107,7 @@ def build() -> dict[str, int]:
     with chunks_path.open("w", encoding="utf-8", newline="\n") as handle:
         for doc_slug, document in corpus.documents.items():
             for parent, children in document.groups:
-                first_child = children[0]
-                first_child_index = int(first_child.chunk_id.rsplit("-c", 1)[1])
-                parent_start = corpus.children[first_child.chunk_id][1] - first_child_index * manifest_payload["child_stride"]
+                parent_start = corpus.parent_offsets[parent.chunk_id]
                 for chunk in (parent, *children):
                     start = parent_start if not chunk.parent_id else corpus.children[chunk.chunk_id][1]
                     row = {

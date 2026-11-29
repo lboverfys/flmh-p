@@ -76,6 +76,28 @@ class BenchmarkTests(unittest.IsolatedAsyncioTestCase):
         ids = {json.loads(line)["id"] for line in (destination / "chunks.jsonl").read_text(encoding="utf-8").splitlines()}
         self.assertEqual(ids, self.corpus.parents.keys() | self.corpus.children.keys())
 
+    def test_prepare_preserves_parent_line_range_when_leading_child_window_is_blank(self):
+        source = self.root / "docs/lead-blank.md"
+        text = " " * 50 + "\n" + " " * 60 + "\n" + "B" * 40 + "\n"
+        source.write_bytes(text.encode("utf-8"))
+        manifest = self.root / "lead-blank-manifest.json"
+        manifest.write_text(json.dumps({
+            "dataset": "lead-blank",
+            "revision": "0" * 40,
+            "child_size": 100,
+            "child_stride": 80,
+            "documents": [{"id": "lead-blank", "path": "docs/lead-blank.md",
+                           "sha256": sha256(text), "sections": [[1, 3]]}],
+        }), encoding="utf-8")
+        corpus = load_corpus(self.root, manifest)
+        (parent, children), = corpus.documents["lead-blank"].groups
+        self.assertEqual([child.chunk_id for child in children], [f"{parent.chunk_id}-c1"])
+        destination = self.root / "lead-blank-prepared"
+        prepare(corpus, None, destination)
+        rows = {row["id"]: row for row in map(json.loads, (destination / "chunks.jsonl").read_text(encoding="utf-8").splitlines())}
+        self.assertEqual(rows[parent.chunk_id]["lines"], [1, 3])
+        self.assertEqual(rows[f"{parent.chunk_id}-c1"]["lines"], [2, 3])
+
     async def test_one_snapshot_shared_vectors_parent_rankings_and_paired_case_extraction(self):
         gold = freeze_review(self.corpus, self.review)
         published, embedder, reranker = AsyncMock(), AsyncMock(), AsyncMock()

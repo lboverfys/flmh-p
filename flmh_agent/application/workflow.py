@@ -612,7 +612,11 @@ def _media_specification(state: AgentState) -> dict[str, Any]:
 
 def selected_query_region(state: AgentState) -> str:
     queries = state["plan"]["queries"]
-    for query, result in zip(queries, state.get("product_results", [])):
+    catalog_queries = [
+        query for query in queries
+        if query.get("tool_kind") not in {"product_trend", "product_creators"}
+    ]
+    for query, result in zip(catalog_queries, state.get("product_results", [])):
         if state["selected_product"] in _extract_products(result) and query.get("region"):
             return query["region"]
     return next((query["region"] for query in queries if query.get("region")), None) or state.get("slot_values", {}).get("region") or "ID"

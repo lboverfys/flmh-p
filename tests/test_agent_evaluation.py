@@ -81,6 +81,7 @@ class AgentEvaluationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"tool"', REACT_PROMPT)
         self.assertIn('"arguments"', REACT_PROMPT)
         self.assertIn('{"query":{"tool_kind":"product_search","region":"US","keyword":"露营灯"}}', REACT_PROMPT)
+        self.assertIn('{"query":{"tool_kind":"product_ranking","region":"CA","ranking_limit":1}}', REACT_PROMPT)
         with self.assertRaises(ValidationError) as raised:
             ProductQuery.model_validate({"tool": "product_search", "arguments": {"region": "US"}})
         self.assertIn("extra_forbidden", {error["type"] for error in raised.exception.errors()})
@@ -91,7 +92,7 @@ class AgentEvaluationTests(unittest.IsolatedAsyncioTestCase):
         _, requests = await self.play(task, "react", [reply(final)])
         prompt = requests[0]["messages"][0]["content"]
         for text in ("扁平对象", "tool_kind", "product_id", "trend_days", "creator_limit", "query_id",
-                     '"tool"', '"arguments"', '"depends_on"', '"product_id_from_query"', "target_language", "knowledge_query"):
+                     '"tool"', '"arguments"', '"depends_on"', '"category_from_query"', '"product_id_from_query"', "target_language", "knowledge_query"):
             self.assertIn(text, prompt)
         self.assertIn('{"query":{"tool_kind":"product_trend"', prompt)
 

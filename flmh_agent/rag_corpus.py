@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import accumulate
 from pathlib import Path
 from typing import Annotated, Literal
@@ -107,6 +107,7 @@ class Corpus:
     documents: dict[str, Document]
     parents: dict[str, Chunk]
     children: dict[str, tuple[Chunk, int]]  # child and its start in the normalized source file
+    parent_offsets: dict[str, int] = field(default_factory=dict)
 
     def check_evidence(self, evidence: Evidence) -> None:
         document = self.documents.get(evidence.document)
@@ -162,6 +163,7 @@ def load_corpus(root: Path, manifest_path: Path) -> Corpus:
                 parent_offset = section_start + (parent_index - next_parent_index) * PARENT_SIZE
                 groups.append((parent, children))
                 corpus.parents[parent.chunk_id] = parent
+                corpus.parent_offsets[parent.chunk_id] = parent_offset
                 for child in children:
                     child_index = int(child.chunk_id.rsplit("-c", 1)[1])
                     corpus.children[child.chunk_id] = (child, parent_offset + child_index * child_stride)

@@ -345,6 +345,17 @@ class Stage4AlignmentTests(IdentityTestCase):
         self.assertEqual(selected_query_region(state), "CA")
         self.assertEqual(selected_query_region({**state, "plan": {"queries": [{"tool_kind": "product_trend"}]},
                                                 "product_results": [{"products": [selected]}]}), "GB")
+        aligned_state = {
+            "plan": {"queries": [
+                {"tool_kind": "product_trend", "product_id": "us-cup"},
+                {"tool_kind": "product_search", "region": "US"},
+                {"tool_kind": "product_search", "region": "CA"},
+            ]},
+            "selected_product": selected,
+            "product_results": [{"products": [{"id": "us-cup"}]}, {"products": [selected]}],
+            "slot_values": {"region": "GB"},
+        }
+        self.assertEqual(selected_query_region(aligned_state), "CA")
         upgraded = upgrade_slot_checkpoint({"user_request": "查询", "plan": {"queries": [
             {"tool_kind": "product_trend", "product_id": "us-cup"},
             {"tool_kind": "product_search", "region": "CA", "keyword": "旅行杯"}]}})
