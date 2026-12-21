@@ -135,11 +135,14 @@ def choose_market_product(decision: Mapping[str, Any], product_id: str, region: 
                and (not region or item["region"] == region)]
     if not matches:
         raise ValueError("该商品未通过当前选品条件，请先修订条件或选择合格商品。")
-    return min(matches, key=lambda item: (item["query"].get("max_price") is None, item["query"].get("max_price") or 0))
+    choice = min(matches, key=lambda item: (item["query"].get("max_price") is None, item["query"].get("max_price") or 0))
+    scope = next((scope for scope in decision.get("scopes", []) if scope["query"] == choice["query"]
+                  and scope["as_of"] == choice["as_of"]), None)
+    if decision.get("ruleVersion") != RULE_VERSION or not scope or "catalog" not in scope.get("versions", {}):
+        raise ValueError("候选缺少当前筛选规则或快照版本，请先刷新选品结果。")
+    return {**choice, "versions": scope["versions"], "ruleVersion": RULE_VERSION}
 
 
 def same_choice(choice: Mapping[str, Any], product: Mapping[str, Any]) -> bool:
-    return all(choice["facts"].get(key) == product.get(key) for key in (
-        "id", "region", "category", "title", "currency", "price", "source", "sourceRef", "offShelf",
-        "factVersion", "categoryVersion", "snapshotCutoff", "scoreVersion",
-    ))
+    return (choice.get("ruleVersion") == RULE_VERSION and choice.get("eligible") is True
+            and choice.get("facts") == fact_reference(product))

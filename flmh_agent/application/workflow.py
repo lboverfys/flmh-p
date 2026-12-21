@@ -432,8 +432,26 @@ def build_workflow(
             categories = {q["category"] for q in queries if q.get("region") == slots["region"] and q.get("category")}
             if not issue and categories and categories != {bound.get("category")}:
                 issue = "商品与指定类目不符"
-            if not issue and state.get("market_choice") and not same_choice(state["market_choice"], bound):
-                issue = "商品名称、类目或价格等选品依据已变更，请清空编号并刷新候选"
+            choice = state.get("market_choice")
+            if not issue and choice:
+                if (not same_choice(choice, bound)
+                        or choice["metrics"]["endExclusive"] != versions.get("utcDate")):
+                    issue = "选品事实或统计窗口已变化，请清空编号并刷新候选"
+                elif choice["versions"]["catalog"] != versions["catalog"]:
+                    # Identity reviews and creator evidence can change without a new product metric.
+                    query = choice["query"]
+                    days = next((q["trend_days"] for q in queries if q.get("trend_days")), 30)
+                    try:
+                        refreshed = await budget.run(lambda: _candidate_batch(
+                            tools, [query], {"versions": versions, "days": days}))
+                        latest = market_decision(list(refreshed.values()), state["user_request"])
+                    except (ValueError, KeyError, TypeError) as exc:
+                        raise ReadFailure("CANDIDATE_SNAPSHOT_CHANGED") from exc
+                    eligible = next((row for row in latest["candidates"] if row["productId"] == product_id
+                                     and row["region"] == slots["region"] and row["eligible"]), None)
+                    if (not eligible or eligible["identity"] != choice["identity"]
+                            or eligible["facts"] != choice["facts"] or eligible["metrics"] != choice["metrics"]):
+                        issue = "所选商品的可比依据或指标已变化，请清空编号并刷新候选"
             if issue:
                 return {"selected_product": {}, "product_results": [], "product_results_snapshot": "", "binding_cache": {},
                         "query_outcomes": {"product_detail": "MISSING_BINDING"}, "required_slots": ["product_id"], "error": f"{issue}，请重新选择商品。尚未报价。"}
