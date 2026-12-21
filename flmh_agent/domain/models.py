@@ -337,6 +337,12 @@ class AgentState(TypedDict, total=False):
     conclusion_dependencies: dict[str, dict[str, int]]
     reused_queries: list[str]
     query_failures: dict[str, str]
+    query_outcomes: dict[str, str]
+    query_repairs: dict[str, str]
+    read_budget: dict[str, int]
+    read_incomplete: bool
+    decision_cache: dict[str, dict[str, str]]
+    binding_cache: dict[str, Any]
     knowledge_cache_key: str
     knowledge_result: dict[str, Any]
     configuration_todos: list[str]

@@ -14,6 +14,7 @@ from langgraph.types import interrupt
 from pydantic import ValidationError
 
 from flmh_agent.config import Settings
+from flmh_agent.application.read_execution import ReadBudget, ReadFailure, failure_kind, repair_binding
 from flmh_agent.domain.content import RULE_VERSION, ContentBusinessError, bind_brief, build_content_request, fact_reference, traceable
 from flmh_agent.domain.media_production import MediaOptions, MediaProductionRequest, media_status, summarize_media
 from flmh_agent.domain.models import AgentPlan, AgentState, ContentBrief, ProductQuery, ReadDecision
@@ -157,6 +158,11 @@ def build_workflow(
             "decision_facts": {},
             "market_decision": state.get("market_decision", {}) if state.get("market_choice") else {},
             "query_failures": {},
+            "query_repairs": {},
+            "query_outcomes": {},
+            "read_budget": {},
+            "read_incomplete": False,
+            "decision_cache": {},
             "reused_queries": [],
             "knowledge_result": state.get("knowledge_result", {}) if plan.knowledge_query else {},
             "knowledge_cache_key": state.get("knowledge_cache_key", "") if plan.knowledge_query else "",
@@ -177,78 +183,153 @@ def build_workflow(
                 result[name] = {}
         return result
 
-    async def run_bi_query(state: AgentState) -> dict[str, Any]:
-        if bi_query is None or not bi_principal:
-            raise RuntimeError("BI query adapter or authorized service principal is not configured")
-        result = await bi_query.query(state["plan"]["analysis_question"], bi_principal)
-        return {"bi_result": dict(result)}
+    def read_budget(state: AgentState) -> ReadBudget:
+        options = settings or Settings()
+        return ReadBudget(options.agent_max_queries_per_plan, options.request_timeout_seconds, state.get("read_budget", {}))
 
-    async def read_product_history(state: AgentState) -> dict[str, Any]:
-        if state.get("product_history"):
-            return {}
+    def read_result(result: dict[str, Any], budget: ReadBudget) -> dict[str, Any]:
+        spent = budget.snapshot()
+        failures = result.get("query_failures", {})
+        if failures:
+            incomplete = (not spent["remainingMs"] or spent["calls"] >= spent["maxCalls"]
+                          or spent["reads"] >= spent["maxQueries"]
+                          or any(failure_kind(code) in {"LIMIT_REACHED", "INVALID_DECISION"} for code in failures.values()))
+            result["read_incomplete"] = incomplete
+            result["error"] = ("查询未完成，已到时间、调用或规划边界，请缩小范围后重新发起。"
+                               if incomplete else "部分只读查询失败，已保留成功结果，可重试失败分支。")
+            result["error"] += " 未完成节点 " + "、".join(failures)
+            result["selected_product"] = {}
+            result["market_decision"] = {}
+            result["decision_facts"] = {}
+            result["content_brief"] = {}
+        return {**result, "read_budget": spent}
+
+    async def guarded(name: str, operation: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
+        try:
+            return await operation()
+        except ReadFailure as failure:
+            return {"query_failures": {name: str(failure)}, "query_outcomes": {name: failure_kind(str(failure))}}
+
+    def direct_node(name: str, operation: Callable[[AgentState, ReadBudget], Awaitable[dict[str, Any]]]):
+        async def read(state: AgentState) -> dict[str, Any]:
+            budget = read_budget(state)
+            result = await guarded(name, lambda: operation(state, budget))
+            return read_result(result, budget)
+        return read
+
+    async def run_bi_query(state: AgentState, budget: ReadBudget) -> dict[str, Any]:
+        if bi_query is None or not bi_principal:
+            return {"configuration_todos": ["BI_DATABASE_URI", "SQL_PERMISSIONS"], "error": "缺少授权的只读分析配置。"}
+        result = await budget.run(lambda: bi_query.query(state["plan"]["analysis_question"], bi_principal))
+        return {"bi_result": dict(result), "query_outcomes": {"bi": "SUCCEEDED" if result.get("rows") else "EMPTY"}}
+
+    def missing_product(name: str) -> dict[str, Any]:
+        return {"required_slots": ["product_id"], "error": "指定商品不存在、编号不符或来源缺失，请重新选择商品。",
+                "query_outcomes": {name: "MISSING_BINDING"}, name: {}}
+
+    async def read_product_history(state: AgentState, budget: ReadBudget) -> dict[str, Any]:
         product = state["plan"]["product_history_id"]
-        history = dict(await tools.get_creator_observations(product) if _creator_count_request(state["user_request"])
-                       else await tools.get_product_history(product))
-        return {"product_history": history,
+        fetch = tools.get_creator_observations if _creator_count_request(state["user_request"]) else tools.get_product_history
+        history = dict(await budget.run(lambda: fetch(product)))
+        if (history.get("product") or {}).get("id") != product:
+            return missing_product("product_history")
+        if not isinstance(history.get("metrics"), list):
+            raise ReadFailure("TOOL_RESPONSE_INVALID:history")
+        return {"product_history": history, "query_outcomes": {"product_history": "SUCCEEDED" if history["metrics"] else "EMPTY"},
                 "conclusion_dependencies": _dependencies(state, "product_history")}
 
-    async def read_product_detail(state: AgentState) -> dict[str, Any]:
-        if state.get("product_detail"):
-            return {}
-        detail = dict(await tools.get_product_detail(state["plan"]["product_detail_id"]))
-        if not detail.get("product") or detail["product"].get("id") != state["plan"]["product_detail_id"]:
-            return {"required_slots": ["product_id"], "error": "指定商品不存在或编号不符，请重新选择商品。"}
-        return {"product_detail": detail,
+    async def read_product_detail(state: AgentState, budget: ReadBudget) -> dict[str, Any]:
+        product_id = state["plan"]["product_detail_id"]
+        detail = dict(await budget.run(lambda: tools.get_product_detail(product_id)))
+        if (detail.get("product") or {}).get("id") != product_id:
+            return missing_product("product_detail")
+        return {"product_detail": detail, "query_outcomes": {"product_detail": "SUCCEEDED"},
                 "conclusion_dependencies": _dependencies(state, "product_detail")}
 
-    async def read_product_daily(state: AgentState) -> dict[str, Any]:
-        if state.get("product_daily"):
-            return {}
+    async def read_product_daily(state: AgentState, budget: ReadBudget) -> dict[str, Any]:
         product_id = state["plan"]["product_daily_id"]
-        detail = await tools.get_product_detail(product_id)
-        if not detail.get("product") or detail["product"].get("id") != product_id:
-            return {"required_slots": ["product_id"], "error": "指定商品不存在或编号不符，请重新选择商品。"}
-        source = detail["product"]["source"]
-        if not isinstance(source, str) or not source.strip():
-            raise ValueError("product source is required for daily statistics")
-        result = dict(await tools.get_product_daily(product_id, source))
-        return {"product_daily": {**result, "productId": product_id, "source": source},
+        versions = await budget.run(tools.product_versions, kind="metadata")
+        if type(versions.get("catalog")) is not int or versions["catalog"] < 0:
+            raise ReadFailure("TOOL_RESPONSE_INVALID:versions")
+        key = _fingerprint({"dailyProductId": product_id, "catalog": versions["catalog"]})
+        saved = state.get("binding_cache", {})
+        if saved.get("key") == key:
+            product = saved["product"]
+        else:
+            detail = await budget.run(lambda: tools.get_product_detail(product_id), kind="metadata")
+            product = detail.get("product") or {}
+        source = product.get("source")
+        if product.get("id") != product_id or not isinstance(source, str) or not source.strip():
+            return missing_product("product_daily")
+        cache = {"key": key, "product": product}
+        try:
+            result = dict(await budget.run(lambda: tools.get_product_daily(product_id, source)))
+            if not isinstance(result.get("items"), list):
+                raise ReadFailure("TOOL_RESPONSE_INVALID:daily")
+        except ReadFailure as failure:
+            return {"binding_cache": cache, "query_failures": {"product_daily": str(failure)},
+                    "query_outcomes": {"product_detail": "SUCCEEDED", "product_daily": failure_kind(str(failure))}}
+        return {"product_daily": {**result, "productId": product_id, "source": source}, "binding_cache": cache,
+                "query_outcomes": {"product_detail": "SUCCEEDED", "product_daily": "SUCCEEDED" if result["items"] else "EMPTY"},
                 "conclusion_dependencies": _dependencies(state, "product_daily")}
 
-    async def retrieve_knowledge(state: AgentState) -> dict[str, Any]:
+    async def retrieve_knowledge(state: AgentState, budget: ReadBudget) -> dict[str, Any]:
         if knowledge_query is None:
             return {"error": "知识库适配尚未配置；未生成检索结果。", "configuration_todos": [
                 "BGE_M3_URL", "BGE_M3_MODEL", "BGE_M3_DIMENSION", "BGE_RERANKER_URL", "BGE_RERANKER_MODEL", "ELASTICSEARCH_URL", "ELASTICSEARCH_INDEX"
             ]}
         loaded = await load_evidence(state, state["plan"]["knowledge_query"], state.get("knowledge_cache_key"),
-                                     state.get("knowledge_result"))
-        return {"knowledge_result": loaded["result"], "knowledge_cache_key": loaded["key"]}
+                                     state.get("knowledge_result"), budget)
+        return {"knowledge_result": loaded["result"], "knowledge_cache_key": loaded["key"],
+                "query_outcomes": {"knowledge": "SUCCEEDED" if loaded["result"]["chunks"] else "EMPTY"}}
 
     async def load_evidence(state: AgentState, query: str, previous_key: str | None,
-                            previous: Mapping[str, Any] | None) -> dict[str, Any]:
+                            previous: Mapping[str, Any] | None, budget: ReadBudget) -> dict[str, Any]:
         slots = state["slot_values"]
         read_version = getattr(knowledge_query, "active_corpus_version", None)
-        version = (await read_version() if read_version else getattr(knowledge_query, "corpus_version", "")
-                   or (settings.rag_corpus_version if settings else ""))
-        key = _fingerprint({"query": query, "corpus_version": version,
+        version = (await budget.run(read_version, kind="metadata") if read_version
+                   else getattr(knowledge_query, "corpus_version", "") or (settings.rag_corpus_version if settings else ""))
+        key = _fingerprint({"query": query, "corpus_version": version, "rule": RULE_VERSION,
                             "deps": {k: slots.get(k) for k in ("product_id", "product", "region", "target_language")}})
         if version and key == previous_key and previous:
             return {"key": key, "result": dict(previous)}
-        result = dict(await knowledge_query.retrieve(query))
-        if read_version and await read_version() != version:
-            raise RuntimeError("published corpus changed during evidence retrieval")
+        result = dict(await budget.run(lambda: knowledge_query.retrieve(query), kind="evidence"))
+        if read_version and await budget.run(read_version, kind="metadata") != version:
+            raise ReadFailure("CORPUS_VERSION_CHANGED")
+        if not isinstance(result.get("chunks"), list):
+            raise ReadFailure("TOOL_RESPONSE_INVALID:knowledge")
         return {"result": {**result, "corpusVersion": version or None}, "key": key if version else ""}
 
     async def search_products(state: AgentState) -> dict[str, Any]:
-        queries = state["plan"]["queries"]
+        budget = read_budget(state)
+        products = guarded("products", lambda: query_products(state, budget))
+        if not state["plan"].get("knowledge_query"):
+            return read_result(await products, budget)
+        # These reads are independent. Only the content brief combines product facts with rule evidence.
+        knowledge = guarded("knowledge", lambda: retrieve_knowledge(state, budget))
+        parts = await asyncio.gather(products, knowledge, return_exceptions=True)
+        for part in parts:
+            if isinstance(part, BaseException):
+                raise part
+        result, evidence = parts
+        merged = {**result, **evidence}
+        for key in ("query_outcomes", "query_failures"):
+            merged[key] = {**result.get(key, {}), **evidence.get(key, {})}
+        return read_result(merged, budget)
+
+    async def query_products(state: AgentState, budget: ReadBudget) -> dict[str, Any]:
+        queries = [dict(query) for query in state["plan"]["queries"]]
+        budget.validate_graph(queries)
         slots = state["slot_values"]
         product_id = slots.get("product_id")
         adaptive = state.get("execution_route", {}).get("mode") == "REACT"
         if adaptive and len(queries) < 2:
             return {"required_slots": ["user_request"], "error": "请明确条件所需的只读查询和命中后的动作。"}
-        versions = dict(await tools.product_versions())
-        if any(type(versions.get(key)) is not int or versions[key] < 0 for key in ("catalog", "ranking")):
-            raise ValueError("invalid product revision metadata")
+        single_read = (len(queries) == 1 and not product_id and not state["plan"]["create_content"]
+                       and (queries[0].get("tool_kind") == "product_ranking" or queries[0].get("product_id")))
+        versions = {} if single_read else dict(await budget.run(tools.product_versions, kind="metadata"))
+        if not single_read and any(type(versions.get(key)) is not int or versions[key] < 0 for key in ("catalog", "ranking")):
+            raise ReadFailure("TOOL_RESPONSE_INVALID:versions")
         if any(q.get("tool_kind") in {"product_trend", "product_search"} for q in queries):
             versions["utcDate"] = datetime.now(timezone.utc).date().isoformat()
         currencies = {} if "product_currency" in state.get("slot_overrides", {}) else regional_currencies(
@@ -256,17 +337,29 @@ def build_workflow(
         snapshot = _fingerprint({"queries": queries, "condition": state["user_request"] if adaptive else None,
                                  "product_id": product_id, "versions": versions, "currencies": currencies,
                                  "region": slots.get("region"), "currency": slots.get("product_currency")})
-        if not adaptive and state.get("product_results") and state.get("product_results_snapshot") == snapshot:
+        if (not single_read and not adaptive and state.get("product_results") and state.get("product_results_snapshot") == snapshot
+                and not state.get("query_failures")):
             return {
+                "data_versions": versions, "market_decision": market_decision(state["product_results"], state["user_request"])
+                if not product_id else state.get("market_decision", {}),
+                "query_outcomes": {name: status for name, status in state.get("query_outcomes", {}).items()
+                                   if status in {"EMPTY", "SUCCEEDED"}},
                 "reused_queries": [query.get("query_id") or f"query-{index}" for index, query in enumerate(queries, 1)],
                 "execution_batches": state.get("execution_batches") or [[query.get("query_id") or f"query-{index}" for index, query in enumerate(queries, 1)]],
             }
         bound = None
+        binding_cache = {}
         if product_id:
             if not state.get("slot_overrides", {}).get("region"):
                 return {"required_slots": ["region"], "error": "请补充点选商品的目标市场后再查询。"}
-            detail = await tools.get_product_detail(product_id)
-            bound = detail.get("product")
+            key = _fingerprint({"product": product_id, "region": slots["region"], "catalog": versions["catalog"],
+                                "limit": slots.get("product_max_price"), "currency": slots.get("product_currency")})
+            saved = state.get("binding_cache", {})
+            if key == saved.get("key"):
+                bound = saved["product"]
+            else:
+                detail = await budget.run(lambda: tools.get_product_detail(product_id), kind="metadata")
+                bound = detail.get("product")
             limits = [q["max_price"] for q in queries if q.get("region") == slots["region"] and q.get("max_price") is not None]
             limit = min(limits) if limits else slots["product_max_price"]
             if limit is not None and not slots.get("product_currency"):
@@ -278,18 +371,30 @@ def build_workflow(
             if not issue and state.get("market_choice") and not same_choice(state["market_choice"], bound):
                 issue = "商品名称、类目或价格等选品依据已变更，请清空编号并刷新候选"
             if issue:
-                return {"selected_product": {}, "product_results": [], "product_results_snapshot": "",
-                        "required_slots": ["product_id"], "error": f"{issue}，请重新选择商品。尚未报价。"}
+                return {"selected_product": {}, "product_results": [], "product_results_snapshot": "", "binding_cache": {},
+                        "query_outcomes": {"product_detail": "MISSING_BINDING"}, "required_slots": ["product_id"], "error": f"{issue}，请重新选择商品。尚未报价。"}
+            binding_cache = {"key": key, "product": bound}
         batches: list[list[str]] = []
         decisions: list[dict[str, str]] = []
+        decision_cache = {}
+        statuses: dict[str, str] = {}
+        repairs = dict(state.get("query_repairs", {}))
 
         async def decide(available: Mapping[str, Any], completed: Mapping[str, Any]) -> ReadDecision:
-            choice = await next_read(planner, state["user_request"], state["plan"]["source"], available, completed)
+            key = _fingerprint({"request": state["user_request"], "available": available,
+                                "completed": completed, "versions": versions})
+            cached = state.get("decision_cache", {}).get(key)
+            if cached:
+                choice = ReadDecision.model_validate(cached)
+            else:
+                choice = await budget.run(lambda: next_read(
+                    planner, state["user_request"], state["plan"]["source"], available, completed), kind="decision")
+            decision_cache[key] = choice.model_dump(exclude_none=True)
             decisions.append(choice.model_dump(exclude_none=True))
             return choice
 
         raw_results, cache, reused, failures = await _layered_search(
-            queries, tools, state.get("query_cache", {}) if versions == state.get("data_versions") else {},
+            queries, tools, {} if single_read else state.get("query_cache", {}), budget=budget, repairs=repairs, statuses=statuses,
             batches_out=batches, bound=bound, decide=decide if adaptive else None, selection={"currency": slots.get("product_currency"),
                 "currencies": currencies, "versions": versions,
                 "days": next((q["trend_days"] for q in queries if q.get("trend_days")), 30)})
@@ -314,32 +419,31 @@ def build_workflow(
             "product_creators": dict(_dependencies(state, "product_creators")["product_creators"]),
         }
         decision = market_decision(catalog_results, state["user_request"]) if not product_id else state.get("market_decision", {})
-        if decisions and (decisions[-1]["action"] == "clarify" or
-                          decisions[-1]["action"] == "finish" and state["plan"]["create_content"]):
-            return {"product_results": catalog_results, "market_decision": decision, "product_results_snapshot": "",
-                    "data_versions": versions, "execution_batches": batches, "query_cache": cache,
-                    "product_trends": trends, "product_creators": creators, "read_decisions": decisions,
-                    "required_slots": ["user_request"], "error": decisions[-1]["reason"] + " 请补充查询或创作条件。"}
-        if not product_id and not failures and not decision and any(q.get("tool_kind") == "product_search" for q in queries):
+        result = {
+            "plan": {**state["plan"], "queries": queries},
+            "product_results": catalog_results, "market_decision": decision, "product_results_snapshot": "",
+            "data_versions": versions, "execution_batches": batches, "query_cache": cache, "binding_cache": binding_cache,
+            "product_trends": trends, "product_creators": creators, "read_decisions": decisions,
+            "decision_cache": decision_cache, "query_repairs": repairs, "query_outcomes": statuses,
+            "reused_queries": reused, "conclusion_dependencies": dependencies,
+            **({"selected_product": {}, "decision_facts": {}} if catalog_results != state.get("product_results") else {}),
+        }
+        if failures:
+            if all(failure_kind(code) in {"MISSING_BINDING", "DEPENDENCY_UNMET"} for code in failures.values()):
+                missing = "product" if decision.get("action") == "ABSTAIN" else "product_id"
+                return {**result, "required_slots": [missing],
+                        "error": decision.get("reason", "") + " 缺少唯一可核对的商品或类目，已停止关联查询，请补充条件。"}
+            return {**result, "query_failures": failures}
+        if decisions and (decisions[-1]["action"] == "clarify"
+                          or decisions[-1]["action"] == "finish" and state["plan"]["create_content"]):
+            return {**result, "required_slots": ["user_request"],
+                    "error": decisions[-1]["reason"] + " 请补充查询或创作条件。"}
+        if not product_id and not decision and any(q.get("tool_kind") == "product_search" for q in queries):
             if state["plan"]["create_content"] or len({q.get("region") for q in queries}) > 1:
-                return {"product_results": catalog_results, "product_results_snapshot": "", "market_decision": {},
-                        "data_versions": versions, "execution_batches": batches, "query_cache": cache, "read_decisions": decisions,
-                        "required_slots": ["product"], "error": "请先补充商品关键词、规格或明确的商品编号。尚未报价。"}
-        if decision and not product_id and failures and all(reason in {"PRODUCT_BINDING_SOURCE_EMPTY", "PRODUCT_BINDING_AMBIGUOUS",
-                "CATEGORY_BINDING_SOURCE_EMPTY", "CATEGORY_BINDING_CATEGORY_MISSING", "CATEGORY_BINDING_AMBIGUOUS",
-                "DEPENDENCY_FAILED"} for reason in failures.values()):
-            return {"product_results": catalog_results, "product_results_snapshot": "", "market_decision": decision,
-                    "data_versions": versions, "query_cache": cache, "execution_batches": batches,
-                    "product_trends": trends, "product_creators": creators, "reused_queries": reused, "read_decisions": decisions,
-                    "required_slots": ["product_id"], "error": decision["reason"] + " 请选定商品后继续关联查询。"}
-        return {"product_results": catalog_results, "product_results_snapshot": "" if failures else snapshot,
-                "market_decision": decision, "read_decisions": decisions,
-                "data_versions": versions,
-                "execution_batches": batches, "product_trends": trends, "product_creators": creators,
-                **({"selected_product": {}} if catalog_results != state.get("product_results") else {}),
-                "query_cache": cache, "reused_queries": reused,
-                "query_failures": failures, "error": "部分查询失败；成功结果已保留，可重试失败查询。" if failures else "",
-                "conclusion_dependencies": dependencies}
+                return {**result, "required_slots": ["product"], "error": "请先补充商品关键词、规格或明确的商品编号。尚未报价。"}
+        if not single_read:
+            result["product_results_snapshot"] = snapshot
+        return result
 
     async def select_product(state: AgentState) -> dict[str, Any]:
         product_id = state["slot_values"].get("product_id")
@@ -369,7 +473,7 @@ def build_workflow(
             result.update(required_slots=["budget_max"], error="内容生产需要明确且至少为 0.01 的预算上限；尚未创建报价或任务。")
         return result
 
-    async def prepare_content_request(state: AgentState) -> dict[str, Any]:
+    async def prepare_content_request(state: AgentState, budget: ReadBudget) -> dict[str, Any]:
         explicit_lang = state.get("slot_values", {}).get("target_language") or state["plan"].get("target_language")
         effective_lang = explicit_lang or default_language_for_region(
             selected_query_region(state),
@@ -382,7 +486,7 @@ def build_workflow(
             facts = state["decision_facts"]
             query = (f"{facts['region']} {facts.get('category') or ''} {effective_lang} 营销合规 价格折扣 "
                      f"销量 规格 达人覆盖 绝对化承诺 {state['user_request']}")
-            rule_cache = await load_evidence(state, query, rule_cache.get("key"), rule_cache.get("result"))
+            rule_cache = await load_evidence(state, query, rule_cache.get("key"), rule_cache.get("result"), budget)
             knowledge = rule_cache["result"]
         snapshot = _fingerprint({"product": state["decision_facts"], "request": state["user_request"],
                                  "rule_version": RULE_VERSION, "draft": state.get("source_content_sha256"),
@@ -658,12 +762,18 @@ def build_workflow(
             return {"summary": "\n".join(f"[{item['id']}] {item['text']}\n来源：{item.get('sourceRef', '')}" for item in chunks)
                     or "知识库没有返回可引用资料；未编造答案。"}
         if state.get("market_decision") and not state.get("selected_product"):
-            return {"summary": state["market_decision"]["reason"]}
+            reason = state["market_decision"]["reason"]
+            if state.get("read_decisions"):
+                reason += " " + state["read_decisions"][-1]["reason"]
+            return {"summary": reason}
         products = [product for result in state.get("product_results", []) for product in _extract_products(result)]
         parts = [
             f"规划来源：{plan['source']}。",
             f"商品查询返回 {len(products)} 条结果。",
         ]
+        empty = [name for name, outcome in state.get("query_outcomes", {}).items() if outcome == "EMPTY"]
+        if empty:
+            parts.append("以下查询正常完成，未返回匹配记录 " + "、".join(empty) + "。")
         for result in state.get("product_results", []):
             if "adapter" in result:
                 parts.append(f"榜单索引：{result['adapter']}。")
@@ -709,14 +819,14 @@ def build_workflow(
         return "confirm_quote" if state.get("confirmation", {}).get("confirmed") is True else "summary"
 
     graph.add_node("plan_request", plan_request)
-    graph.add_node("run_bi_query", run_bi_query)
-    graph.add_node("read_product_history", read_product_history)
-    graph.add_node("read_product_detail", read_product_detail)
-    graph.add_node("read_product_daily", read_product_daily)
-    graph.add_node("retrieve_knowledge", retrieve_knowledge)
+    graph.add_node("run_bi_query", direct_node("bi", run_bi_query))
+    graph.add_node("read_product_history", direct_node("product_history", read_product_history))
+    graph.add_node("read_product_detail", direct_node("product_detail", read_product_detail))
+    graph.add_node("read_product_daily", direct_node("product_daily", read_product_daily))
+    graph.add_node("retrieve_knowledge", direct_node("knowledge", retrieve_knowledge))
     graph.add_node("search_products", search_products)
     graph.add_node("select_product", select_product)
-    graph.add_node("prepare_content_request", prepare_content_request)
+    graph.add_node("prepare_content_request", direct_node("content_rules", prepare_content_request))
     graph.add_node("create_quote", create_quote)
     graph.add_node("request_confirmation", request_confirmation)
     graph.add_node("confirm_quote", confirm_quote)
@@ -726,17 +836,15 @@ def build_workflow(
     graph.add_node("read_media_status", read_media_status)
     graph.add_node("summarize", summarize)
     graph.add_edge(START, "plan_request")
-    graph.add_conditional_edges("plan_request", lambda state: "daily" if state["plan"].get("product_daily_id") else "detail" if state["plan"].get("product_detail_id") else "history" if state["plan"].get("product_history_id") else "bi" if state["plan"].get("analysis_question") else "knowledge" if state["plan"].get("knowledge_query") else "products", {
+    graph.add_conditional_edges("plan_request", lambda state: "daily" if state["plan"].get("product_daily_id") else "detail" if state["plan"].get("product_detail_id") else "history" if state["plan"].get("product_history_id") else "bi" if state["plan"].get("analysis_question") else "products" if state["plan"]["queries"] else "knowledge", {
         "daily": "read_product_daily", "detail": "read_product_detail", "history": "read_product_history", "bi": "run_bi_query", "products": "search_products", "knowledge": "retrieve_knowledge",
     })
-    graph.add_conditional_edges("retrieve_knowledge", lambda state: "products" if state["plan"]["queries"] and not state.get("error") else "summary", {
-        "products": "search_products", "summary": "summarize",
-    })
+    graph.add_edge("retrieve_knowledge", "summarize")
     graph.add_edge("run_bi_query", "summarize")
     graph.add_edge("read_product_history", "summarize")
     graph.add_edge("read_product_detail", "summarize")
     graph.add_edge("read_product_daily", "summarize")
-    graph.add_conditional_edges("search_products", lambda state: "summary" if state.get("query_failures") or state.get("required_slots") else "select", {
+    graph.add_conditional_edges("search_products", lambda state: "summary" if state.get("error") or state.get("query_failures") or state.get("required_slots") else "select", {
         "summary": "summarize", "select": "select_product",
     })
     graph.add_conditional_edges("select_product", after_selection, {
@@ -859,15 +967,30 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
                           previous: Mapping[str, dict[str, Any]],
                           *, batches_out: list[list[str]] | None = None, bound: Mapping[str, Any] | None = None,
                           decide: Callable[[Mapping[str, Any], Mapping[str, Any]], Awaitable[ReadDecision]] | None = None,
+                          budget: ReadBudget | None = None, repairs: dict[str, str] | None = None,
+                          statuses: dict[str, str] | None = None,
                           selection: Mapping[str, Any] | None = None) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], list[str], dict[str, str]]:
     if not 1 <= len(queries) <= 6:
         raise ValueError("the plan must contain 1 to 6 product queries")
+    budget = budget or ReadBudget(6, Settings().request_timeout_seconds, {})
+    budget.validate_graph(queries)
+    repairs = {} if repairs is None else repairs
+    statuses = {} if statuses is None else statuses
+    versions = (selection or {}).get("versions", {})
     pending = {query.get("query_id") or f"query-{index+1}": query for index, query in enumerate(queries)}
     order = list(pending)
     completed: dict[str, dict[str, Any]] = {}
     cache: dict[str, dict[str, Any]] = {}
     reused: list[str] = []
     failures: dict[str, str] = {}
+    completed_keys: dict[str, str] = {}
+
+    def cache_key(query: Mapping[str, Any], **arguments: Any) -> str:
+        revision = {key: value for key, value in versions.items()
+                    if key != "ranking" or query.get("tool_kind") == "product_ranking"}
+        return _fingerprint({"query": query, "parameters": arguments, "versions": revision,
+                             "upstream": {dep: (completed_keys[dep], completed[dep]) for dep in query.get("depends_on", [])}})
+
     while pending:
         ready = [name for name, query in pending.items() if set(query.get("depends_on", [])) <= completed.keys()]
         if not ready:
@@ -877,11 +1000,17 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
             if failures:
                 failures.update({name: "DEPENDENCY_FAILED" for name in pending})
                 break
-            choice = await decide({name: pending[name] for name in ready}, completed)
-            if choice.action != "read":
+            try:
+                choice = await decide({name: pending[name] for name in ready}, completed)
+                if choice.action == "read" and choice.query_id not in ready:
+                    raise ValueError("READ_ACTION_NOT_ALLOWED")
+            except (ReadFailure, ValueError) as failure:
+                failures["decision"] = str(failure) if isinstance(failure, ReadFailure) else "READ_ACTION_NOT_ALLOWED"
+                failures.update({name: "DEPENDENCY_FAILED" for name in pending})
                 break
-            if choice.query_id not in ready:
-                raise ValueError("READ_ACTION_NOT_ALLOWED")
+            if choice.action != "read":
+                statuses.update({name: "SKIPPED_CONDITION" for name in pending})
+                break
             ready = [choice.query_id]
         if batches_out is not None:
             batches_out.append(list(ready))
@@ -904,12 +1033,12 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
                 region = arguments["region"]
                 currency = selection["currencies"].get(region) if selection["currencies"] else selection["currency"]
                 arguments.update(query_id=name, currency=currency)
-            key = _fingerprint({"arguments": arguments, "selection": selection if market else None,
-                                "dependencies": {dep: completed[dep] for dep in query.get("depends_on", [])}})
+            key = cache_key(query, arguments=arguments, days=selection["days"] if market else None)
             catalog[name] = arguments, key
             if market and key not in previous:
                 requests.append(arguments)
-        batch = asyncio.create_task(_candidate_batch(tools, requests, selection)) if requests and selection else None
+        batch = (asyncio.create_task(budget.run(lambda: _candidate_batch(tools, requests, selection)))
+                 if requests and selection else None)
 
         async def execute(name: str) -> tuple[str, dict[str, Any], str, bool]:
             if name in invalid:
@@ -924,9 +1053,11 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
                     prods = _extract_products(src)
                     if not prods:
                         raise ValueError("PRODUCT_BINDING_SOURCE_EMPTY")
-                    if "market" in src and len(prods) != 1:
+                    if len(prods) != 1:
                         raise ValueError("PRODUCT_BINDING_AMBIGUOUS")
                     product = prods[0]
+                    if bound and product.get("region") == bound["region"] and product.get("id") != bound["id"]:
+                        raise ValueError("PRODUCT_BINDING_ID_MISMATCH")
                     if query.get("region") and product.get("region") != query["region"]:
                         raise ValueError("PRODUCT_BINDING_MARKET_MISMATCH")
                     pid = product.get("id")
@@ -935,65 +1066,88 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
                 elif bound:
                     if query.get("region") and query["region"] != bound["region"]:
                         raise ValueError("PRODUCT_BINDING_MARKET_MISMATCH")
+                    if pid is not None and pid != bound["id"]:
+                        raise ValueError("PRODUCT_BINDING_ID_MISMATCH")
                     pid = bound["id"]
                 if not isinstance(pid, str) or not pid.strip():
                     raise ValueError("PRODUCT_BINDING_ID_MISSING")
-                if tool_kind == "product_trend":
-                    days = int(query.get("trend_days") or 30)
-                    key = _fingerprint({"tool_kind": tool_kind, "product_id": pid, "days": days,
-                                        "dependencies": {dep: completed[dep] for dep in query.get("depends_on", [])}})
-                    if key in previous:
-                        return name, dict(previous[key]), key, True
-                    fn = getattr(tools, "get_product_trend", None)
-                    if fn is None:
-                        raise RuntimeError("product_trend tool is not available")
-                    resp = dict(await fn(pid, days=days))
-                    if resp.get("productId", pid) != pid:
-                        raise ValueError("PRODUCT_BINDING_ID_MISMATCH")
-                    return name, {"_kind": "product_trend", "productId": pid, **resp}, key, False
-                limit = int(query.get("creator_limit") or 20)
-                key = _fingerprint({"tool_kind": tool_kind, "product_id": pid, "limit": limit,
-                                    "dependencies": {dep: completed[dep] for dep in query.get("depends_on", [])}})
+                is_trend = tool_kind == "product_trend"
+                limit = (query.get("trend_days") or 30) if is_trend else (query.get("creator_limit") or 20)
+                key = cache_key(query, product_id=pid, limit=limit, bound=bound if bound and pid == bound["id"] else None)
                 if key in previous:
                     return name, dict(previous[key]), key, True
-                fn = getattr(tools, "get_product_creators", None)
-                if fn is None:
-                    raise RuntimeError("product_creators tool is not available")
-                resp = dict(await fn(pid, limit=limit))
-                if resp.get("productId", pid) != pid:
+                if is_trend:
+                    resp = dict(await budget.run(lambda: tools.get_product_trend(pid, days=limit)))
+                else:
+                    resp = dict(await budget.run(lambda: tools.get_product_creators(pid, limit=limit)))
+                product = resp.get("product") or {}
+                if resp.get("code") == "PRODUCT_NOT_FOUND":
+                    raise ValueError("PRODUCT_BINDING_SOURCE_EMPTY")
+                if resp.get("productId", product.get("id")) != pid or product and product.get("id") != pid:
                     raise ValueError("PRODUCT_BINDING_ID_MISMATCH")
-                return name, {"_kind": "product_creators", "productId": pid, **resp}, key, False
+                if query.get("region") and product.get("region") and product["region"] != query["region"]:
+                    raise ValueError("PRODUCT_BINDING_MARKET_MISMATCH")
+                if not isinstance(resp.get("points" if is_trend else "creators"), list):
+                    raise ReadFailure("TOOL_RESPONSE_INVALID")
+                return name, {**resp, "_kind": tool_kind, "productId": pid}, key, False
 
             if bound and query.get("region") == bound["region"]:
-                return name, {"products": [dict(bound)]}, _fingerprint({"query": query, "bound": bound}), False
+                key = cache_key(query, bound=bound)
+                return name, {"products": [dict(bound)]}, key, key in previous
 
             arguments, key = catalog[name]
             if key in previous:
                 return name, dict(previous[key]), key, True
             if batch is not None and "query_id" in arguments:
                 return name, (await batch)[name], key, False
-            return name, dict(await tools.search_products(arguments)), key, False
+            result = dict(await budget.run(lambda: tools.search_products(arguments)))
+            entries = result.get("products", result.get("data"))
+            if isinstance(entries, Mapping):
+                entries = entries.get("products")
+            if not isinstance(entries, list) or any(not isinstance(entry, Mapping) for entry in entries):
+                raise ReadFailure("TOOL_RESPONSE_INVALID")
+            return name, result, key, False
 
         tasks = [asyncio.create_task(execute(name), name=name) for name in ready]
         outcomes = await asyncio.gather(*tasks, return_exceptions=True)
         for name, outcome in zip(ready, outcomes):
             if isinstance(outcome, BaseException):
-                if isinstance(outcome, asyncio.CancelledError):
+                if not isinstance(outcome, Exception) or isinstance(outcome, PermissionError):
                     raise outcome
+                if isinstance(outcome, ReadFailure):
+                    failures[name] = str(outcome)
+                    del pending[name]
+                    continue
+                if not isinstance(outcome, (ValueError, KeyError, TypeError)):
+                    raise outcome
+                if str(outcome) == "PRODUCT_BINDING_ID_MISSING" and not bound:
+                    try:
+                        if repair_binding(name, queries, repairs, budget):
+                            pending[name] = queries[order.index(name)]
+                            continue
+                    except ReadFailure as failure:
+                        failures[name] = str(failure)
+                        del pending[name]
+                        continue
                 failures[name] = str(outcome) if str(outcome) in {
                     "CATEGORY_BINDING_SOURCE_EMPTY", "CATEGORY_BINDING_CATEGORY_MISSING", "CATEGORY_BINDING_CATEGORY_INVALID",
                     "PRODUCT_BINDING_SOURCE_EMPTY", "PRODUCT_BINDING_ID_MISSING",
                     "PRODUCT_BINDING_AMBIGUOUS", "CATEGORY_BINDING_AMBIGUOUS", "CANDIDATE_SNAPSHOT_CHANGED",
                     "PRODUCT_BINDING_MARKET_MISMATCH", "PRODUCT_BINDING_ID_MISMATCH",
-                } else type(outcome).__name__
+                } else "TOOL_RESPONSE_INVALID:" + type(outcome).__name__
                 del pending[name]
                 continue
             name, result, key, was_reused = outcome
             completed[name] = result
+            completed_keys[name] = key
+            items = (result.get("points") if result.get("_kind") == "product_trend" else
+                     result.get("creators") if result.get("_kind") == "product_creators" else _extract_products(result))
+            statuses[name] = "SUCCEEDED" if items else "EMPTY"
             cache[key] = result
             if was_reused:
                 reused.append(name)
             del pending[name]
+    statuses.update({name: failure_kind(code) for name, code in failures.items()})
     return [completed[name] for name in order if name in completed], cache, reused, failures
 
 

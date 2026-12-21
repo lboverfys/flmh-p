@@ -152,6 +152,8 @@ class AgentApplication:
                 raise RunNotFoundError("run_id does not exist")
             if "request_confirmation" in previous.next:
                 raise RunConflictError("waiting for confirmation; use the confirmation endpoint")
+            if previous.values.get("read_incomplete"):
+                return _snapshot_response(run_id, previous)
             failed_queries = previous.values.get("query_failures")
             if not previous.next and not failed_queries:
                 return await self._refresh_task(run_id, previous)
@@ -167,8 +169,8 @@ class AgentApplication:
                     if "create_quote" not in previous.next:
                         return _snapshot_response(run_id, previous)
                 elif failed_queries:
-                    resume_from = "retrieve_knowledge" if previous.values["plan"].get("knowledge_query") else "plan_request"
-                    await graph.aupdate_state(graph_config, {"query_failures": {}, "error": ""}, as_node=resume_from)
+                    await graph.aupdate_state(graph_config, {"query_failures": {}, "error": "", "required_slots": []},
+                                              as_node="plan_request")
                 read_only_tail = {"read_task_status", "read_media_status", "summarize"}
                 can_write = previous.values.get("plan", {}).get("create_content") and (
                     failed_queries or any(step not in read_only_tail for step in previous.next))
@@ -666,12 +668,13 @@ class _LazyToolSession:
         self._ready = asyncio.Event()
         self._stop = asyncio.Event()
         self._owner: asyncio.Task[None] | None = None
+        self._startup_failure_delivered = False
 
     async def __aenter__(self) -> _LazyToolSession:
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
-        if self._owner is not None:
+        if self._owner is not None and not self._startup_failure_delivered:
             self._stop.set()
             if not self._ready.is_set():
                 self._owner.cancel()
@@ -698,7 +701,12 @@ class _LazyToolSession:
                 self._owner = asyncio.create_task(self._own_session())
             await self._ready.wait()
             if self._tools is None:
-                await self._owner
+                try:
+                    await self._owner
+                except Exception:
+                    # The completed owner has already exited its context. Report startup only to the waiting read.
+                    self._startup_failure_delivered = True
+                    raise
                 raise RuntimeError("MCP tool session closed before becoming available")
         return self._tools
 
@@ -795,7 +803,8 @@ def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
     ]
     return {
         "runId": run_id,
-        "status": ("needs_configuration" if values.get("configuration_todos") else "retryable" if values.get("query_failures") else "needs_input" if values.get("required_slots") else "awaiting_confirmation" if pending_confirmation
+        "status": ("incomplete" if values.get("read_incomplete")
+                   else "needs_configuration" if values.get("configuration_todos") else "retryable" if values.get("query_failures") else "needs_input" if values.get("required_slots") else "awaiting_confirmation" if pending_confirmation
                    else "needs_verification" if values.get("media_status", {}).get("status") == "SUBMISSION_UNKNOWN"
                    or values.get("task_status", {}).get("status") in {"SUBMISSION_UNKNOWN", "VERIFYING_CONTENT"}
                    else "content_blocked" if values.get("task_status", {}).get("status") == "CONTENT_BLOCKED"
@@ -816,6 +825,9 @@ def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
         "conclusionDependencies": values.get("conclusion_dependencies", {}),
         "reusedQueries": values.get("reused_queries", []),
         "failedQueries": values.get("query_failures", {}),
+        "queryOutcomes": values.get("query_outcomes", {}),
+        "queryRepairs": values.get("query_repairs", {}),
+        "readBudget": values.get("read_budget", {}),
         "slotSnapshot": values.get("slot_snapshot", ""),
         "invalidated": values.get("invalidated", []),
         "products": products,

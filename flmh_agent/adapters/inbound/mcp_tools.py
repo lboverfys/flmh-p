@@ -104,6 +104,8 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
     async def product_creator_observations(product_id: Annotated[str, Field(min_length=1, max_length=96)]) -> dict[str, Any]:
         """Read up to 30 snapshots of a product's related-author count. No names or individual creator records."""
         history = await gateway.get_product_history(product_id, limit=30)
+        if history.get("code") == "PRODUCT_NOT_FOUND":
+            return history
         fields = ("metricVersion", "capturedAt", "source", "sourceRef", "relatedAuthorCount")
         return {"product": history["product"], "scope": "PRODUCT_RELATED_AUTHOR_COUNTS",
                 "nextBeforeVersion": history.get("nextBeforeVersion"),

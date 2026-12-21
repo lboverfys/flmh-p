@@ -60,12 +60,15 @@ class JavaGatewayClient:
         params = {"limit": query.limit}
         if query.before_version is not None:
             params["beforeVersion"] = query.before_version
-        return await self._request("GET", f"/api/v1/products/{quote(query.product_id, safe='')}/history", params=params)
+        return await self._product_read(query.product_id, "history", params)
 
     async def get_product_detail(self, product_id: str) -> dict[str, Any]:
         query = ProductLookupQuery(product_id=product_id)
+        return await self._product_read(query.product_id, "detail")
+
+    async def _product_read(self, product_id: str, resource: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         try:
-            return await self._request("GET", f"/api/v1/products/{quote(query.product_id, safe='')}/detail")
+            return await self._request("GET", f"/api/v1/products/{quote(product_id, safe='')}/{resource}", params=params)
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 404 and "json" in exc.response.headers.get("content-type", ""):
                 error = exc.response.json()
@@ -83,12 +86,12 @@ class JavaGatewayClient:
     async def get_product_trend(self, product_id: str, *, days: int = 30) -> dict[str, Any]:
         query = ProductLookupQuery(product_id=product_id)
         bounded_days = max(1, min(int(days), 90))
-        return await self._request("GET", f"/api/v1/products/{quote(query.product_id, safe='')}/trend", params={"days": bounded_days})
+        return await self._product_read(query.product_id, "trend", {"days": bounded_days})
 
     async def get_product_creators(self, product_id: str, *, limit: int = 20) -> dict[str, Any]:
         query = ProductLookupQuery(product_id=product_id)
         bounded_limit = max(1, min(int(limit), 50))
-        return await self._request("GET", f"/api/v1/products/{quote(query.product_id, safe='')}/creators", params={"limit": bounded_limit})
+        return await self._product_read(query.product_id, "creators", {"limit": bounded_limit})
 
     async def search_creators(
         self,
