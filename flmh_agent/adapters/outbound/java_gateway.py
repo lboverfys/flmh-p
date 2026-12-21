@@ -106,7 +106,7 @@ class JavaGatewayClient:
         response = await self._request(
             "POST", f"/api/v1/content/quotes/{quote(quote_id, safe='')}/confirm", json={"confirmed": True, "scope": scope}
         )
-        return {**response, "confirmed": response.get("status") == "CONFIRMED"}
+        return {**response, "confirmed": response.get("status") in {"CONFIRMED", "CONSUMED"}}
 
     async def submit_task(self, request: Mapping[str, Any], idempotency_key: str) -> dict[str, Any]:
         payload: dict[str, Any] = {

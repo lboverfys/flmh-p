@@ -281,7 +281,9 @@ class AgentApplication:
                 if currency and "budget_currency" not in updates:
                     updates["budget_currency"] = currency
                     overrides["budget_currency"] = currency
-            needs_requote = bool(values.get("quote")) and not _valid_pending_quote(values, run_id)
+            needs_requote = (bool(values.get("quote")) and not _valid_pending_quote(values, run_id)
+                             or values.get("business_code") in {"PRODUCT_FACTS_CHANGED", "QUOTE_REFRESH_REQUIRED",
+                                                                "QUOTE_NOT_CONFIRMABLE", "QUOTE_EXPIRED"})
             if (not needs_requote and not contextual_media_edit and user_request == values["user_request"]
                     and overrides == values.get("slot_overrides", {}) and currency == values.get("budget_currency_override")):
                 return _snapshot_response(run_id, previous)
@@ -838,6 +840,7 @@ def _validate_session_version(value: int) -> None:
 def _valid_pending_quote(values: Mapping[str, Any], run_id: str) -> bool:
     quote = values.get("quote") or {}
     if (not values.get("budget_ok") or quote.get("status") != "PENDING_CONFIRMATION"
+            or not (quote.get("snapshot") or {}).get("inputDigest")
             or quote.get("scope") != {"runId": run_id, "revision": values.get("revision")}
             or quote.get("quoteId") != values.get("confirmation_request", {}).get("quoteId")
             or not isinstance(quote.get("expiresAt"), str)):

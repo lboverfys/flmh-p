@@ -467,8 +467,18 @@ def build_workflow(
         scope = {"runId": state["run_id"], "revision": state["revision"]}
         if state["quote"].get("scope") != scope or not state.get("budget_ok"):
             raise ContentBusinessError(409, "QUOTE_REVISION_CONFLICT")
-        response = await tools.confirm_quote(quote_id, scope=scope)
-        if response.get("confirmed") is not True or response.get("quoteId") != quote_id or response.get("scope") != scope:
+        try:
+            response = await tools.confirm_quote(quote_id, scope=scope)
+        except ContentBusinessError as exc:
+            if exc.status != 409 or exc.code not in {"QUOTE_REFRESH_REQUIRED", "QUOTE_NOT_CONFIRMABLE", "QUOTE_EXPIRED"}:
+                raise
+            return {"required_slots": ["quote"], "error": "报价失效或关键事实已变化，请刷新报价并再次确认。",
+                    "business_code": exc.code, "budget_ok": False, "quote": {}, "idempotency_key": "",
+                    "confirmation": {}, "confirmed_quote": {}, "confirmation_request": {}, "media_request": {},
+                    "data_versions": {}, "decision_facts": {}, "selected_product": {}, "product_results": [],
+                    "content_brief": {}, "content_input_snapshot": ""}
+        if (response.get("confirmed") is not True or response.get("quoteId") != quote_id or response.get("scope") != scope
+                or (response.get("snapshot") or {}).get("inputDigest") != state["quote"]["snapshot"]["inputDigest"]):
             raise RuntimeError("content service did not confirm the quote")
         return {"confirmed_quote": dict(response), "conclusion_dependencies": _dependencies(state, "confirmed_quote")}
 
@@ -683,8 +693,10 @@ def build_workflow(
     graph.add_conditional_edges("request_confirmation", after_confirmation, {
         "confirm_quote": "confirm_quote", "summary": "summarize",
     })
-    graph.add_conditional_edges("confirm_quote", lambda state: "media" if state["plan"]["content_type"] == "product_media" else "text", {
-        "media": "submit_media_run", "text": "submit_content_task",
+    graph.add_conditional_edges("confirm_quote", lambda state: (
+        "summary" if not state.get("confirmed_quote") else "media" if state["plan"]["content_type"] == "product_media" else "text"
+    ), {
+        "summary": "summarize", "media": "submit_media_run", "text": "submit_content_task",
     })
     graph.add_edge("submit_media_run", "read_media_status")
     graph.add_edge("read_media_status", "summarize")
