@@ -94,7 +94,7 @@ class RuleBasedPlanner:
             return AgentPlan(summary="本地规则规划；查询指定商品的指标快照，保留采集时间与来源。",
                              queries=[], create_content=False, content_type="", product_history_id=history_id, source="RULES")
         detail_id = find_detail_product_id(text, slots)
-        if detail_id is not None and not wants_content:
+        if detail_id is not None and not (wants_content or wants_trend_dag or wants_creators_dag):
             return AgentPlan(summary="本地规则规划；查询指定商品详情，保留来源与未知字段。",
                              queries=[], create_content=False, content_type="", product_detail_id=detail_id, source="RULES")
         pure_bi_agg_terms = ("统计", "gmv", "排行", "排行榜", "类目统计", "数据分析", "机会分", "风险分", "top", "销售额")
@@ -125,6 +125,8 @@ class RuleBasedPlanner:
         regional_keywords = "product" not in slots and any(word is not None for word, _ in regional.values())
         regional_limits = any(limit is not None for _, limit in regional.values())
         attach_dag_children = bool((wants_trend_dag or wants_creators_dag) and len(regions) == 1)
+        if attach_dag_children and 1 + int(wants_trend_dag) + int(wants_creators_dag) > self.max_queries:
+            raise ValueError("the requested dependencies exceed the configured query limit")
         queries = []
         for idx, region in enumerate(regions):
             local_keyword, local_price = regional.get(region, (None, None))
@@ -187,6 +189,10 @@ def find_daily_product_id(text: str, slots: Mapping[str, object]) -> str | None:
 def _find_product_id(text: str, slots: Mapping[str, object], intent_terms: tuple[str, ...]) -> str | None:
     if not any(term in text.casefold() for term in intent_terms):
         return None
+    return explicit_product_id(text, slots)
+
+
+def explicit_product_id(text: str, slots: Mapping[str, object]) -> str | None:
     if "product_id" in slots:
         return normalize_slots(dict(slots))["product_id"]
     if "product" in slots:

@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 
 from flmh_agent.config import Settings
-from flmh_agent.domain.models import AgentPlan, PlanResponse
+from flmh_agent.domain.models import AgentPlan, PlanResponse, ReadDecision
 from flmh_agent.domain.identity import current_identity
 from flmh_agent.domain.planning import find_budget_currency, find_daily_product_id, find_detail_product_id, find_history_product_id
 
@@ -101,6 +101,25 @@ class ModelGatewayPlanner:
     def __init__(self, model_gateway: ModelGatewayClient) -> None:
         self.model_gateway = model_gateway
 
+    async def choose_read(self, request: str, available: Mapping[str, Any],
+                          observations: Mapping[str, Any]) -> ReadDecision:
+        response = await self.model_gateway.complete(
+            purpose="agent_plan", temperature=self.model_gateway.settings.agent_planner_temperature,
+            max_tokens=min(512, self.model_gateway.settings.agent_planner_max_tokens),
+            messages=[
+                {"role": "system", "content": (
+                    "从已验证的只读查询中选择一步。只返回 JSON {action,query_id,reason}。"
+                    "action=read 时只能选择 available 中的一个键作为 query_id，不得改变参数。"
+                    "条件已判定且不需再查时 action=finish；观测不足或无法判定时 action=clarify。"
+                    "后两种动作不传 query_id。reason 仅给出简短的业务依据，不给出推理过程。"
+                    "匹配数为零与观测缺失、候选截断区分处理。不得确认、提交、生成或输出工具指令。"
+                )},
+                {"role": "user", "content": json.dumps(
+                    {"request": request, "available": available, "observations": observations}, ensure_ascii=False)},
+            ],
+        )
+        return ReadDecision.model_validate(_json_content(response["content"]))
+
     async def plan(self, user_request: str, slots: Mapping[str, object]) -> AgentPlan:
         settings = getattr(self.model_gateway, "settings", None)
         max_queries = getattr(settings, "agent_max_queries_per_plan", 6)
@@ -121,9 +140,10 @@ class ModelGatewayPlanner:
                         "analysis_question=null；BI 分析流程中 queries=[] 且 analysis_question 为原始分析问题。"
                         "商品查询字段为 region、keyword、category、max_price，以及可选的 tool_kind（product_search/product_ranking/product_trend/product_creators）、query_id、depends_on、category_from_query、product_id、product_id_from_query、trend_days、creator_limit；"
                         "查地区商品榜单时给该条查询 ranking_limit（1到50），不带目录筛选；查询某商品的关联达人数用 product_history_id，只返回计数观测，不提供达人名单。"
+                        "条件查询先列出判断条件的首个查询，再列出可能需要的只读分支与直接依赖，各自使用唯一 query_id。"
                         "depends_on 只可引用本计划已有 query_id，依赖必须无环；互不依赖的查询将并行执行。"
                         "跨地区同类选品可用 category_from_query 指定 depends_on 内的直接上游查询 ID，"
-                        "仅将该上游第一条商品的 category 绑定为本次查询的类目，不得同时填静态 category；"
+                        "仅将该上游唯一可确定的类目绑定为本次查询的类目，不得同时填静态 category；"
                         "分析商品趋势或关联达人时可用 tool_kind='product_trend' 或 'product_creators' 并通过 product_id_from_query 绑定直接上游 query_id。"
                         "target_language 填写 BCP-47 语种标签（如 en-US、id-ID、th-TH、vi-VN、ms-MY、zh-CN）；未指明时为 null。"
                         "product_search 与 product_ranking 必须提供两位大写 region；product_trend 与 product_creators 按 product_id 或 product_id_from_query 查询，region 可省略或填写所属市场代码。"
@@ -143,7 +163,7 @@ class ModelGatewayPlanner:
                         "create_content=false，content_type=''，analysis_question 和 knowledge_query 为 null。"
                         "明确商品 ID 的详情/detail 请求只填 product_detail_id，queries=[]，create_content=false，"
                         "content_type=''，analysis_question、knowledge_query 和 product_history_id 为 null；详情和历史不可混在同一计划。"
-                        "只可使用原始请求或 product 槽位明确提供的商品 ID，不得由商品名猜 ID；未给 ID 时保持 BI/商品检索。"
+                        "只可使用原始请求明确标注或 product_id 槽位明确提供的商品 ID，不得由商品名猜 ID；未给 ID 时保持 BI/商品检索。"
                         "明确商品 ID 的日统计/日报/日评分/daily 请求只填 product_daily_id，queries=[]，create_content=false，"
                         "content_type=''，其他独立查询字段为 null；该接口只读已有来源日统计，不执行重算或补造缺失日期。"
                     ),

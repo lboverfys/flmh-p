@@ -1,0 +1,164 @@
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from typing import Any, Protocol
+
+from .models import AgentPlan, ProductQuery, ReadDecision
+from .planning import (
+    CONTENT_TERMS, CREATOR_COUNT_TERMS, CREATOR_QUERY_TERMS, DAILY_TERMS, HISTORY_TERMS,
+    RAG_INTENT_TERMS, TREND_QUERY_TERMS, Planner, RuleBasedPlanner, explicit_product_id, _find_regions,
+)
+
+_CONDITIONAL = re.compile(r"如果|若(?:有|无|没|是|销量|价格|趋势|查询|上涨|下降)|否则|视结果|根据.{0,18}(?:结果|走势|情况).{0,8}(?:决定|选择|再查)|\b(?:if|otherwise)\b", re.I)
+_EMPTY_ALTERNATIVE = re.compile(
+    r"[,，;；]\s*(?:如果|若)?(?:没有(?:结果|匹配|找到|合适的)?|没找到|无结果|为空|查不到)(?:的话)?\s*[,，]?\s*(?:则|就)?(?:再查|改查|换查|改搜|再搜|再看|换成|改为)\s*"
+)
+_HAS_MATCH = re.compile(r"(?:如果|若)(?:查到|找到|有(?:结果|商品|匹配|合适))")
+_GROWTH = re.compile(r"(?:如果|若).{0,10}(?:增长|上涨|上升|为正|大于\s*0)(?:则|就|再|[,，])")
+_SIMPLE_SEARCH = re.compile(r"^(?:请(?:帮我)?|帮我)?(?:在)?(?:查找|查|查询|搜索|找|看看)[^，,；;。？?]{1,96}[。？?]?$")
+
+
+class ReadPlanner(Planner, Protocol):
+    async def choose_read(self, request: str, available: Mapping[str, Any],
+                          observations: Mapping[str, Any]) -> ReadDecision: ...
+
+
+class AdaptivePlanner:
+    def __init__(self, rules: RuleBasedPlanner, model: ReadPlanner | None):
+        self.rules = rules
+        self.model = model
+
+    async def plan(self, user_request: str, slots: Mapping[str, object]) -> AgentPlan:
+        text = user_request.strip()
+        identifier = explicit_product_id(text, slots)
+        content = any(term in text for term in CONTENT_TERMS)
+        conditional = bool(_CONDITIONAL.search(text) or _EMPTY_ALTERNATIVE.search(text))
+        # A labelled identifier is authoritative. Descriptive words and IDs are never interchangeable.
+        if identifier and not conditional and not content and not any(term in text for term in RAG_INTENT_TERMS):
+            if any(term in text.casefold() for term in (*DAILY_TERMS, *CREATOR_COUNT_TERMS)):
+                return await self.rules.plan(text, slots)
+            creators = any(term in text for term in CREATOR_QUERY_TERMS)
+            trend = any(term in text for term in TREND_QUERY_TERMS)
+            if not creators and not trend:
+                if any(term in text.casefold() for term in HISTORY_TERMS):
+                    return await self.rules.plan(text, slots)
+                return AgentPlan(summary="直接读取明确编号的商品事实。", queries=[], product_detail_id=identifier,
+                                 create_content=False, content_type="", source="RULES")
+            if (not slots.get("product_id") and slots.get("product_max_price") is None
+                    and not _find_regions(text) and not slots.get("region")):
+                reads = []
+                if trend:
+                    reads.append(ProductQuery(tool_kind="product_trend", product_id=identifier, trend_days=30))
+                if creators:
+                    reads.append(ProductQuery(tool_kind="product_creators", product_id=identifier, creator_limit=20))
+                return AgentPlan(summary="按明确编号读取商品关联数据。", queries=reads,
+                                 create_content=False, content_type="", source="RULES")
+        if not content and not identifier and not slots.get("product"):
+            parts = _EMPTY_ALTERNATIVE.split(text, maxsplit=1)
+            if len(parts) == 2 and all(parts):
+                first = await self.rules.plan(parts[0], slots)
+                if len(first.queries) == 1 and first.queries[0].tool_kind == "product_search":
+                    primary = first.queries[0]
+                    other = dict(slots)
+                    if not _find_regions(parts[1]):
+                        other.setdefault("region", primary.region)
+                    if primary.max_price is not None:
+                        other.setdefault("product_max_price", primary.max_price)
+                    second = await self.rules.plan(parts[1], other)
+                    if len(second.queries) == 1 and second.queries[0].tool_kind == "product_search":
+                        fallback = second.queries[0]
+                        if not fallback.keyword and primary.keyword:
+                            fallback = fallback.model_copy(update={"keyword": primary.keyword})
+                        return AgentPlan(summary="首个查询没有合格结果时再查询指定备选项。",
+                                         queries=[primary.model_copy(update={"query_id": "primary"}),
+                                                  fallback.model_copy(update={"query_id": "alternative", "depends_on": ["primary"]})],
+                                         create_content=False, content_type="", source="RULES")
+        if not self.model and conditional and not content and (_HAS_MATCH.search(text) or _GROWTH.search(text)):
+            initial = re.split(r"[,，;；]?\s*(?:如果|若)", text, maxsplit=1)[0].strip()
+            if initial:
+                suffix = "的走势" if _GROWTH.search(text) or any(t in text for t in TREND_QUERY_TERMS) else ""
+                if any(t in text for t in CREATOR_QUERY_TERMS):
+                    suffix += "关联达人"
+                return await self.rules.plan(initial + suffix, slots)
+        if not self.model or (identifier and not conditional):
+            return await self.rules.plan(text, slots)
+        simple = not conditional and not content and len(_find_regions(text)) <= 1 and (
+            "商品榜单" in text or _SIMPLE_SEARCH.fullmatch(text)
+            or any(term in text.casefold() for term in RAG_INTENT_TERMS))
+        if simple:
+            local = await self.rules.plan(text, slots)
+            if local.analysis_question and not local.create_content:
+                return local
+            if (not local.analysis_question and not local.create_content
+                    and len(local.queries) + int(bool(local.knowledge_query)) == 1
+                    and not any(marker in text for marker in ("同类", "对比", "比较", "再查", "且", "以及", "分别"))):
+                return local
+        return await self.model.plan(text, slots)
+
+
+def execution_route(plan: AgentPlan, request: str) -> dict[str, str]:
+    if plan.queries and (_CONDITIONAL.search(request) or _EMPTY_ALTERNATIVE.search(request)):
+        return {"mode": "REACT", "reason": "后续只读查询取决于实际观测，每次只选择一个已校验的动作。"}
+    if plan.product_daily_id:
+        return {"mode": "DAG", "reason": "先核对商品来源，再读取该来源的日统计。"}
+    if len(plan.queries) > 1 or plan.queries and plan.knowledge_query:
+        reason = "按已知依赖分层执行，同层并行。" if any(q.depends_on for q in plan.queries) else "独立查询可并行或批量读取。"
+        return {"mode": "DAG", "reason": reason}
+    if plan.product_detail_id or plan.product_history_id:
+        return {"mode": "DIRECT", "reason": "编号和所需事实明确，直接查询原商品。"}
+    return {"mode": "DIRECT", "reason": "单一只读目标，直接调用对应工具。"}
+
+
+def observation(result: Mapping[str, Any]) -> dict[str, Any]:
+    if result.get("_kind") == "product_trend":
+        summary = result.get("summary") or {}
+        return {"kind": "trend", "salesGrowthRate": summary.get("salesGrowthRate"),
+                "validPoints": (summary.get("salesWindow") or {}).get("validPoints")}
+    if result.get("_kind") == "product_creators":
+        return {"kind": "creators", "displayed": len(result.get("creators") or [])}
+    market = result.get("market") or {}
+    products = result.get("products", result.get("data", []))
+    if isinstance(products, Mapping):
+        products = products.get("products", [])
+    # No free-form product copy, retrieval passages or credentials enter a decision prompt.
+    return {"kind": "catalog", "matches": len(products), "truncated": market.get("truncated", False),
+            "uncertain": any(item.get("missing") and "FAIL" not in item.get("checks", {}).values()
+                             for item in market.get("candidates", [])),
+            "facts": [{"price": item.get("price"), "currency": item.get("currency"),
+                       "sales7d": (item.get("metrics") or {}).get("sales7d")} for item in products[:5]]}
+
+
+async def next_read(planner: Planner, request: str, source: str, available: Mapping[str, Any],
+                    completed: Mapping[str, Mapping[str, Any]]) -> ReadDecision:
+    if not completed:
+        return ReadDecision(action="read", query_id=next(iter(available)), reason="先获取判断条件所需的观测。")
+    observed = {name: observation(data) for name, data in completed.items()}
+    first = next(iter(observed.values()))
+    if "alternative" in available and _EMPTY_ALTERNATIVE.search(request):
+        if first.get("matches"):
+            return ReadDecision(action="finish", reason="已有合格结果，无需执行备用检索。")
+        if first.get("truncated") or first.get("uncertain"):
+            return ReadDecision(action="clarify", reason="检索被截断或证据不全，无法判断是否为空。")
+        return ReadDecision(action="read", query_id="alternative", reason="首选查询没有合格结果，按原请求查询备选项。")
+    if source == "MODEL_GATEWAY" and isinstance(planner, AdaptivePlanner) and planner.model:
+        choice = await planner.model.choose_read(request, available, observed)
+        if choice.action == "read" and choice.query_id not in available:
+            raise ValueError("READ_ACTION_NOT_ALLOWED")
+        return choice
+    if _GROWTH.search(request):
+        trend = next((row for row in observed.values() if row["kind"] == "trend"), None)
+        if not trend:
+            for name, query in available.items():
+                if query.get("tool_kind") == "product_trend":
+                    return ReadDecision(action="read", query_id=name, reason="先核对走势是否满足继续查询的条件。")
+        elif trend["salesGrowthRate"] is not None and (trend["validPoints"] or 0) >= 2:
+            if trend["salesGrowthRate"] <= 0:
+                return ReadDecision(action="finish", reason="已观测的销量没有增长，不执行条件分支。")
+            return ReadDecision(action="read", query_id=next(iter(available)), reason="有销量增长证据，继续读取指定数据。")
+    elif _HAS_MATCH.search(request) and first.get("kind") == "catalog":
+        if first["matches"]:
+            return ReadDecision(action="read", query_id=next(iter(available)), reason="已有合格候选，继续受约束的关联查询。")
+        if not first["truncated"] and not first["uncertain"]:
+            return ReadDecision(action="finish", reason="没有匹配结果，不继续关联查询。")
+    return ReadDecision(action="clarify", reason="无法可靠判断后续查询的触发条件，请明确所需事实与判断口径。")

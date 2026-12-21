@@ -25,6 +25,7 @@ from flmh_agent.application.rag import HybridKnowledgeService, LocalCorpusFallba
 from flmh_agent.application.text2sql import TextToSqlService
 from flmh_agent.config import Settings
 from flmh_agent.domain.planning import RuleBasedPlanner
+from flmh_agent.domain.routing import AdaptivePlanner
 
 
 @dataclass(frozen=True)
@@ -65,13 +66,9 @@ async def open_runtime(settings: Settings, session_state=None) -> AsyncIterator[
         base_url=settings.identity_service_url, timeout=settings.request_timeout_seconds, trust_env=False,
     ) as identity_http:
         model_gateway = ModelGatewayClient(settings, client=model_http)
-        planner = (
-            ModelGatewayPlanner(model_gateway)
-            if settings.planner_backend == "model_gateway"
-            else RuleBasedPlanner(
-                default_region=settings.agent_default_region,
-                max_queries=settings.agent_max_queries_per_plan,
-            )
+        planner = AdaptivePlanner(
+            RuleBasedPlanner(default_region=settings.agent_default_region, max_queries=settings.agent_max_queries_per_plan),
+            ModelGatewayPlanner(model_gateway) if settings.planner_backend == "model_gateway" else None,
         )
         if settings.bi_database_uri:
             runner = (

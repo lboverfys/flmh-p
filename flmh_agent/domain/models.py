@@ -263,6 +263,8 @@ class AgentState(TypedDict, total=False):
     input_snapshot: str
     invalidated: list[str]
     plan: dict[str, Any]
+    execution_route: dict[str, str]
+    read_decisions: list[dict[str, str]]
     execution_batches: list[list[str]]
     product_results: list[dict[str, Any]]
     product_trends: dict[str, Any]
@@ -313,6 +315,18 @@ class AgentState(TypedDict, total=False):
     knowledge_result: dict[str, Any]
     configuration_todos: list[str]
     content_input_snapshot: str
+
+
+class ReadDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    action: Literal["read", "finish", "clarify"]
+    query_id: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+    reason: str = Field(min_length=1, max_length=240)
+
+    def model_post_init(self, __context: Any) -> None:
+        if (self.action == "read") != (self.query_id is not None) or not self.reason.strip():
+            raise ValueError("only a read action can select a query")
 
 
 class PlanResponse(BaseModel):

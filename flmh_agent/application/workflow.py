@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -16,8 +16,9 @@ from pydantic import ValidationError
 from flmh_agent.config import Settings
 from flmh_agent.domain.content import RULE_VERSION, ContentBusinessError, bind_brief, build_content_request, fact_reference, traceable
 from flmh_agent.domain.media_production import MediaOptions, MediaProductionRequest, media_status, summarize_media
-from flmh_agent.domain.models import AgentPlan, AgentState, ContentBrief, ProductQuery
-from flmh_agent.domain.planning import CREATOR_COUNT_TERMS, find_product_currency, regional_currencies
+from flmh_agent.domain.models import AgentPlan, AgentState, ContentBrief, ProductQuery, ReadDecision
+from flmh_agent.domain.routing import execution_route, next_read
+from flmh_agent.domain.planning import CREATOR_COUNT_TERMS, explicit_product_id, find_product_currency, regional_currencies, _find_regions
 from flmh_agent.domain.product_trend import compare_product_snapshots
 from flmh_agent.domain.selection import binding_issue, search_term
 from flmh_agent.domain.market import candidate_group, market_decision, same_choice
@@ -69,10 +70,20 @@ def build_workflow(
             plan = AgentPlan.model_validate(previous_plan)
         else:
             plan = await planner.plan(state["user_request"], overrides)
+        if (plan.queries and not all(query.product_id for query in plan.queries)
+                and "product_id" not in overrides):
+            supplied_id = explicit_product_id(state["user_request"], overrides)
+            if supplied_id:
+                overrides["product_id"] = supplied_id
+                regions = _find_regions(state["user_request"])
+                if len(regions) == 1:
+                    overrides.setdefault("region", regions[0])
+                normalized = normalize_slots(overrides)
         explicit = {key: normalized[key] for key in overrides}
         plan = _bind_plan_slots(plan, explicit, currency=state.get("budget_currency_override"))
         bound_queries = [query.model_dump() for query in plan.queries]
         _validate_plan_content(plan)
+        route = execution_route(plan, state["user_request"])
         effective = dict(overrides)
         if plan.queries:
             first_region = next((query.region for query in plan.queries if query.region), None)
@@ -124,6 +135,8 @@ def build_workflow(
             "input_snapshot": _fingerprint({"request": state["user_request"], "slots": slot_input}),
             "last_user_request": state["user_request"],
             "plan": plan.model_dump(mode="json"),
+            "execution_route": route,
+            "read_decisions": [],
             "quote": {},
             "budget_ok": False,
             "confirmation": {},
@@ -182,8 +195,8 @@ def build_workflow(
         if state.get("product_detail"):
             return {}
         detail = dict(await tools.get_product_detail(state["plan"]["product_detail_id"]))
-        if not detail.get("product"):
-            return {"required_slots": ["product_id"], "error": "指定商品不存在，请重新选择商品。"}
+        if not detail.get("product") or detail["product"].get("id") != state["plan"]["product_detail_id"]:
+            return {"required_slots": ["product_id"], "error": "指定商品不存在或编号不符，请重新选择商品。"}
         return {"product_detail": detail,
                 "conclusion_dependencies": _dependencies(state, "product_detail")}
 
@@ -192,8 +205,8 @@ def build_workflow(
             return {}
         product_id = state["plan"]["product_daily_id"]
         detail = await tools.get_product_detail(product_id)
-        if not detail.get("product"):
-            return {"required_slots": ["product_id"], "error": "指定商品不存在，请重新选择商品。"}
+        if not detail.get("product") or detail["product"].get("id") != product_id:
+            return {"required_slots": ["product_id"], "error": "指定商品不存在或编号不符，请重新选择商品。"}
         source = detail["product"]["source"]
         if not isinstance(source, str) or not source.strip():
             raise ValueError("product source is required for daily statistics")
@@ -229,6 +242,9 @@ def build_workflow(
         queries = state["plan"]["queries"]
         slots = state["slot_values"]
         product_id = slots.get("product_id")
+        adaptive = state.get("execution_route", {}).get("mode") == "REACT"
+        if adaptive and len(queries) < 2:
+            return {"required_slots": ["user_request"], "error": "请明确条件所需的只读查询和命中后的动作。"}
         versions = dict(await tools.product_versions())
         if any(type(versions.get(key)) is not int or versions[key] < 0 for key in ("catalog", "ranking")):
             raise ValueError("invalid product revision metadata")
@@ -236,9 +252,10 @@ def build_workflow(
             versions["utcDate"] = datetime.now(timezone.utc).date().isoformat()
         currencies = {} if "product_currency" in state.get("slot_overrides", {}) else regional_currencies(
             state["user_request"], state["plan"]["create_content"])
-        snapshot = _fingerprint({"queries": queries, "product_id": product_id, "versions": versions, "currencies": currencies,
+        snapshot = _fingerprint({"queries": queries, "condition": state["user_request"] if adaptive else None,
+                                 "product_id": product_id, "versions": versions, "currencies": currencies,
                                  "region": slots.get("region"), "currency": slots.get("product_currency")})
-        if state.get("product_results") and state.get("product_results_snapshot") == snapshot:
+        if not adaptive and state.get("product_results") and state.get("product_results_snapshot") == snapshot:
             return {
                 "reused_queries": [query.get("query_id") or f"query-{index}" for index, query in enumerate(queries, 1)],
                 "execution_batches": state.get("execution_batches") or [[query.get("query_id") or f"query-{index}" for index, query in enumerate(queries, 1)]],
@@ -263,9 +280,16 @@ def build_workflow(
                 return {"selected_product": {}, "product_results": [], "product_results_snapshot": "",
                         "required_slots": ["product_id"], "error": f"{issue}，请重新选择商品。尚未报价。"}
         batches: list[list[str]] = []
+        decisions: list[dict[str, str]] = []
+
+        async def decide(available: Mapping[str, Any], completed: Mapping[str, Any]) -> ReadDecision:
+            choice = await next_read(planner, state["user_request"], state["plan"]["source"], available, completed)
+            decisions.append(choice.model_dump(exclude_none=True))
+            return choice
+
         raw_results, cache, reused, failures = await _layered_search(
             queries, tools, state.get("query_cache", {}) if versions == state.get("data_versions") else {},
-            batches_out=batches, bound=bound, selection={"currency": slots.get("product_currency"),
+            batches_out=batches, bound=bound, decide=decide if adaptive else None, selection={"currency": slots.get("product_currency"),
                 "currencies": currencies, "versions": versions,
                 "days": next((q["trend_days"] for q in queries if q.get("trend_days")), 30)})
         catalog_results: list[dict[str, Any]] = []
@@ -289,20 +313,26 @@ def build_workflow(
             "product_creators": dict(_dependencies(state, "product_creators")["product_creators"]),
         }
         decision = market_decision(catalog_results, state["user_request"]) if not product_id else state.get("market_decision", {})
+        if decisions and (decisions[-1]["action"] == "clarify" or
+                          decisions[-1]["action"] == "finish" and state["plan"]["create_content"]):
+            return {"product_results": catalog_results, "market_decision": decision, "product_results_snapshot": "",
+                    "data_versions": versions, "execution_batches": batches, "query_cache": cache,
+                    "product_trends": trends, "product_creators": creators, "read_decisions": decisions,
+                    "required_slots": ["user_request"], "error": decisions[-1]["reason"] + " 请补充查询或创作条件。"}
         if not product_id and not failures and not decision and any(q.get("tool_kind") == "product_search" for q in queries):
             if state["plan"]["create_content"] or len({q.get("region") for q in queries}) > 1:
                 return {"product_results": catalog_results, "product_results_snapshot": "", "market_decision": {},
-                        "data_versions": versions, "execution_batches": batches, "query_cache": cache,
+                        "data_versions": versions, "execution_batches": batches, "query_cache": cache, "read_decisions": decisions,
                         "required_slots": ["product"], "error": "请先补充商品关键词、规格或明确的商品编号。尚未报价。"}
         if decision and not product_id and failures and all(reason in {"PRODUCT_BINDING_SOURCE_EMPTY", "PRODUCT_BINDING_AMBIGUOUS",
                 "CATEGORY_BINDING_SOURCE_EMPTY", "CATEGORY_BINDING_CATEGORY_MISSING", "CATEGORY_BINDING_AMBIGUOUS",
                 "DEPENDENCY_FAILED"} for reason in failures.values()):
             return {"product_results": catalog_results, "product_results_snapshot": "", "market_decision": decision,
                     "data_versions": versions, "query_cache": cache, "execution_batches": batches,
-                    "product_trends": trends, "product_creators": creators, "reused_queries": reused,
+                    "product_trends": trends, "product_creators": creators, "reused_queries": reused, "read_decisions": decisions,
                     "required_slots": ["product_id"], "error": decision["reason"] + " 请选定商品后继续关联查询。"}
         return {"product_results": catalog_results, "product_results_snapshot": "" if failures else snapshot,
-                "market_decision": decision,
+                "market_decision": decision, "read_decisions": decisions,
                 "data_versions": versions,
                 "execution_batches": batches, "product_trends": trends, "product_creators": creators,
                 **({"selected_product": {}} if catalog_results != state.get("product_results") else {}),
@@ -827,6 +857,7 @@ async def _candidate_batch(tools: ProductContentPort, queries: list[dict[str, An
 async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPort,
                           previous: Mapping[str, dict[str, Any]],
                           *, batches_out: list[list[str]] | None = None, bound: Mapping[str, Any] | None = None,
+                          decide: Callable[[Mapping[str, Any], Mapping[str, Any]], Awaitable[ReadDecision]] | None = None,
                           selection: Mapping[str, Any] | None = None) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], list[str], dict[str, str]]:
     if not 1 <= len(queries) <= 6:
         raise ValueError("the plan must contain 1 to 6 product queries")
@@ -841,6 +872,16 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
         if not ready:
             failures.update({name: "DEPENDENCY_FAILED" for name in pending})
             break
+        if decide:
+            if failures:
+                failures.update({name: "DEPENDENCY_FAILED" for name in pending})
+                break
+            choice = await decide({name: pending[name] for name in ready}, completed)
+            if choice.action != "read":
+                break
+            if choice.query_id not in ready:
+                raise ValueError("READ_ACTION_NOT_ALLOWED")
+            ready = [choice.query_id]
         if batches_out is not None:
             batches_out.append(list(ready))
 

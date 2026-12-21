@@ -805,6 +805,8 @@ def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
                    else "processing" if values.get("content_task") and values.get("task_status", {}).get("status") not in {"SUCCEEDED", "FAILED", "CANCELLED"}
                    else "completed"),
         "plan": plan,
+        "executionRoute": values.get("execution_route", {}),
+        "readDecisions": values.get("read_decisions", []),
         "executionBatches": values.get("execution_batches", []),
         "slotValues": values.get("slot_values", {}),
         "targetLanguage": values.get("content_brief", {}).get("target_language") or values.get("slot_values", {}).get("target_language"),
