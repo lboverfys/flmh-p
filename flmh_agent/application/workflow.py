@@ -490,7 +490,7 @@ def build_workflow(
         try:
             response = await tools.confirm_quote(quote_id, scope=scope)
         except ContentBusinessError as exc:
-            if exc.status != 409 or exc.code not in {"QUOTE_REFRESH_REQUIRED", "QUOTE_NOT_CONFIRMABLE", "QUOTE_EXPIRED"}:
+            if exc.status != 409 or exc.code not in {"QUOTE_REFRESH_REQUIRED", "QUOTE_NOT_CONFIRMABLE", "QUOTE_EXPIRED", "HANDOFF_SOURCE_INVALID"}:
                 raise
             return {"required_slots": ["quote"], "error": "报价失效或关键事实已变化，请刷新报价并再次确认。",
                     "business_code": exc.code, "budget_ok": False, "quote": {}, "idempotency_key": "",
@@ -648,7 +648,12 @@ def build_workflow(
             elif state.get("media_status"):
                 parts.append(summarize_media(state["media_status"]))
             elif state.get("content_task"):
-                parts.append(f"内容任务：{state['content_task']}；状态：{state.get('task_status', {})}。")
+                task = state.get("task_status") or state["content_task"]
+                parts.append(f"内容任务 {task['taskId']}，状态 {task.get('status')}。")
+                if task.get("status") == "VERIFYING_CONTENT":
+                    parts.append("供应商已受理，等待核验已保存的稿件，可仅恢复核验。")
+                elif task.get("status") == "CONTENT_BLOCKED":
+                    parts.append("供应商已受理，稿件核验未通过。请查看问题原句和修改建议，修订后重新报价。")
                 parts.append(f"内容来源：{state['content_brief']['source']}。")
             elif state.get("confirmation", {}).get("confirmed") is True:
                 parts.append("内容服务已确认报价，但任务提交未返回结果。")

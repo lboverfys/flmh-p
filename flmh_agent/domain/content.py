@@ -12,6 +12,20 @@ RULE_VERSION = "marketing-claims-v2"
 EVIDENCE_FIELDS = ("id", "documentId", "version", "sourceRef", "text", "kind")
 
 
+def approved_draft_digest(task: Mapping[str, Any]) -> str | None:
+    report = task.get("claimReview") or {}
+    text = task.get("generatedContent")
+    if (task.get("status") != "SUCCEEDED" or task.get("submissionStatus") != "ACCEPTED"
+            or not isinstance(text, str) or not text.strip() or not isinstance(report, Mapping)
+            or report.get("status") != "PASSED" or report.get("ruleVersion") != RULE_VERSION
+            or type(task.get("attempt")) is not int or report.get("attempt") != task["attempt"]
+            or not report.get("evidenceVersion") or not isinstance(report.get("findings"), list)
+            or any(not isinstance(item, Mapping) or item.get("verdict") != "SUPPORTED" for item in report["findings"])):
+        return None
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return digest if digest == report.get("draftDigest") else None
+
+
 def _evidence_digest(values: list[str | None]) -> str:
     # Match Java String.length() and the length-prefixed quote digest, including supplementary characters.
     encoded = "".join("|-1:" if value is None else f"|{len(value.encode('utf-16-le')) // 2}:{value}" for value in values)

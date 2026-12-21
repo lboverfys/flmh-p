@@ -15,7 +15,7 @@ from langgraph.graph import START
 
 from flmh_agent.application.workflow import build_workflow, selected_query_region, upgrade_slot_checkpoint
 from flmh_agent.config import Settings
-from flmh_agent.domain.content import ContentBusinessError
+from flmh_agent.domain.content import ContentBusinessError, approved_draft_digest
 from flmh_agent.domain.market import choose_market_product
 from flmh_agent.domain.models import AgentInput, AgentState, ConfirmationInput, MediaHandoff, RevisionInput
 from flmh_agent.domain.media_production import MEDIA_TERMINAL_STATUSES, MediaProductionRequest, explicit_media_options, media_status
@@ -375,7 +375,8 @@ class AgentApplication:
                 return await self._save_media_status(run_id, tools, current)
         task = snapshot.values.get("content_task") or {}
         status = snapshot.values.get("task_status", {}).get("status")
-        if snapshot.next or not task or status in {"SUCCEEDED", "FAILED", "CANCELLED"}:
+        if (snapshot.next or not task or status in {"FAILED", "CANCELLED", "CONTENT_BLOCKED"}
+                or status == "SUCCEEDED" and snapshot.values["task_status"].get("submissionStatus")):
             return _snapshot_response(run_id, snapshot)
         task_id = task["taskId"]
         async with self._tool_session() as tools:
@@ -455,15 +456,21 @@ class AgentApplication:
             task = values.get("content_task") or {}
             final = values.get("task_status") or task
             task_id = task.get("taskId")
-            raw_script = final.get("generatedContent")
-            if (not task_id or final.get("taskId") != task_id or final.get("status") != "SUCCEEDED"
-                    or not isinstance(raw_script, str) or not raw_script.strip()):
-                raise RunConflictError("media handoff requires a successful source task with final content")
-            source = {"source_run_id": run_id, "source_task_id": task_id,
-                      "source_content_sha256": hashlib.sha256(raw_script.encode("utf-8")).hexdigest()}
+            digest = approved_draft_digest(final)
+            if (snapshot.next or not task_id or final.get("taskId") != task_id or not digest or not final.get("quoteId")
+                    or final.get("quoteId") != (values.get("confirmed_quote") or {}).get("quoteId")):
+                raise RunConflictError("请先刷新原任务，仅可转交已通过本次核验的稿件")
+            async with self._tool_session() as tools:
+                current = await tools.get_task(task_id)
+            if (current.get("taskId") != task_id or current.get("quoteId") != final["quoteId"]
+                    or approved_draft_digest(current) != digest or current.get("attempt") != final.get("attempt")
+                    or current["claimReview"]["evidenceVersion"] != final["claimReview"]["evidenceVersion"]):
+                raise RunConflictError("原稿或核验依据已变化，请重新核对")
+            raw_script = current["generatedContent"]
+            source = {"source_run_id": run_id, "source_task_id": task_id, "source_content_sha256": digest}
             selected = dict(values.get("selected_product") or {})
             product_id = selected.get("id")
-            if not product_id or req.get("product_id", product_id) != product_id:
+            if not product_id or current.get("productId") != product_id or req.get("product_id", product_id) != product_id:
                 raise RunConflictError("media handoff must use the product bound to the source script")
             plan = values.get("plan") or {}
             region = (
@@ -790,7 +797,8 @@ def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
         "runId": run_id,
         "status": ("needs_configuration" if values.get("configuration_todos") else "retryable" if values.get("query_failures") else "needs_input" if values.get("required_slots") else "awaiting_confirmation" if pending_confirmation
                    else "needs_verification" if values.get("media_status", {}).get("status") == "SUBMISSION_UNKNOWN"
-                   or values.get("task_status", {}).get("status") == "SUBMISSION_UNKNOWN"
+                   or values.get("task_status", {}).get("status") in {"SUBMISSION_UNKNOWN", "VERIFYING_CONTENT"}
+                   else "content_blocked" if values.get("task_status", {}).get("status") == "CONTENT_BLOCKED"
                    else "retryable" if _can_retry_task(values.get("task_status", {}))
                    else "failed" if values.get("task_status", {}).get("status") == "FAILED"
                    else "processing" if values.get("media_run") and values.get("media_status", {}).get("status") not in MEDIA_TERMINAL_STATUSES
@@ -824,6 +832,7 @@ def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
         "contentTask": values.get("content_task", {}),
         "taskStatus": values.get("task_status", {}),
         "taskRetryable": _can_retry_task(values.get("task_status", {})),
+        "handoffAllowed": approved_draft_digest(values.get("task_status", {})) is not None,
         **({"sourceRunId": values["source_run_id"], "sourceTaskId": values["source_task_id"],
             "sourceContentSha256": values["source_content_sha256"]} if values.get("source_run_id") else {}),
         "mediaRequest": values.get("media_request", {}),
