@@ -5,8 +5,10 @@ import math
 import re
 from typing import Any
 
+from .models import ProductLookupQuery
 
-PRODUCT_SLOTS = ("product", "region", "product_max_price")
+
+PRODUCT_SLOTS = ("product", "product_id", "region", "product_max_price", "product_currency")
 CONTENT_SLOTS = (*PRODUCT_SLOTS, "target_language")
 SLOT_NAMES = (*PRODUCT_SLOTS, "target_language", "budget_max")
 INVALIDATION_ORDER = (
@@ -26,12 +28,12 @@ SLOT_DEPENDENCIES = {
     "content_task": SLOT_NAMES,
     "task_status": SLOT_NAMES,
     "summary": SLOT_NAMES,
-    "product_history": ("product",),
-    "product_detail": ("product",),
+    "product_history": PRODUCT_SLOTS,
+    "product_detail": PRODUCT_SLOTS,
     "media_request": SLOT_NAMES,
     "media_run": SLOT_NAMES,
     "media_status": SLOT_NAMES,
-    "product_daily": ("product",),
+    "product_daily": PRODUCT_SLOTS,
 }
 DEFAULT_REGION_LANGUAGE_MAP = {
     "US": "en-US", "GB": "en-US", "CA": "en-US",
@@ -47,6 +49,8 @@ def normalize_slots(values: dict[str, Any] | None = None) -> dict[str, Any]:
         raise ValueError(f"unknown slot names: {sorted(unknown)}")
     normalized: dict[str, Any] = {
         "product": None,
+        "product_id": None,
+        "product_currency": None,
         "region": "ID",
         "product_max_price": None,
         "target_language": None,
@@ -56,11 +60,17 @@ def normalize_slots(values: dict[str, Any] | None = None) -> dict[str, Any]:
         if name not in source:
             continue
         value = source[name]
-        if name == "product":
+        if name == "product_id":
+            normalized[name] = ProductLookupQuery(product_id=value).product_id if value is not None else None
+        elif name == "product_currency":
+            if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z]{3}", value)):
+                raise ValueError("product_currency must be a three-letter currency code")
+            normalized[name] = value.upper() if value else None
+        elif name == "product":
             if value is not None and not isinstance(value, str):
                 raise ValueError("product slot must be a string")
             normalized[name] = value.strip() or None if value is not None else None
-            if normalized[name] is not None and len(normalized[name]) > 80 and not is_product_identifier(normalized[name]):
+            if normalized[name] is not None and len(normalized[name]) > 80:
                 raise ValueError("product slot must be at most 80 characters")
         elif name == "region":
             if value is not None and not isinstance(value, str):
@@ -99,11 +109,6 @@ def default_language_for_region(region: str | None, mapping_json: str | None = N
             pass
     code = (region or "").strip().upper()
     return table.get(code) or default_language or "en-US"
-
-
-def is_product_identifier(value: str) -> bool:
-    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}", value)
-                and (value.isdigit() or any(char.isdigit() for char in value) and any(char in value for char in "-_:")))
 
 
 def slot_changes(current: dict[str, Any] | None, updates: dict[str, Any] | None) -> tuple[dict[str, Any], set[str]]:

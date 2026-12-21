@@ -163,6 +163,8 @@ SlotAmount = Annotated[int, Field(strict=True, ge=0)] | Annotated[float, Field(s
 
 @with_config(ConfigDict(extra="forbid"))
 class SlotUpdates(TypedDict, total=False):
+    product_id: str | None
+    product_currency: str | None
     product: str | None
     region: str | None
     product_max_price: SlotAmount | None

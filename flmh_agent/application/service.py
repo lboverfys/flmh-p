@@ -438,7 +438,7 @@ class AgentApplication:
                 " ",
                 str(req.get("video_prompt") or f"围绕 {clean_title} 拍摄短视频展示画面 卖点参考 {compact_script}"),
             ).strip()[:600]
-            slot_updates: dict[str, Any] = {"product": product_id, "region": region, "budget_max": budget_num}
+            slot_updates: dict[str, Any] = {"product_id": product_id, "region": region, "budget_max": budget_num}
             lang = req.get("target_language") or slots.get("target_language") or plan.get("target_language")
             if lang:
                 slot_updates["target_language"] = lang

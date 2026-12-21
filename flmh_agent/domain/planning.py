@@ -6,7 +6,7 @@ from typing import Protocol
 
 from .models import AgentPlan, ProductQuery
 from .media_production import explicit_media_options, without_media_fields
-from .slots import is_product_identifier, normalize_slots
+from .slots import normalize_slots
 
 
 REGION_ALIASES = {
@@ -185,19 +185,15 @@ def find_daily_product_id(text: str, slots: Mapping[str, object]) -> str | None:
 def _find_product_id(text: str, slots: Mapping[str, object], intent_terms: tuple[str, ...]) -> str | None:
     if not any(term in text.casefold() for term in intent_terms):
         return None
-    product_slot = slots.get("product")
-    if isinstance(product_slot, str):
-        product_slot = product_slot.strip()
+    if "product_id" in slots:
+        return normalize_slots(dict(slots))["product_id"]
     if "product" in slots:
-        return product_slot if isinstance(product_slot, str) and is_product_identifier(product_slot) else None
+        return None
     labeled = re.findall(r"(?:商品\s*(?:ID|编号|标识)|product\s*ID)\s*[:：=]?\s*([A-Za-z0-9][A-Za-z0-9_.:-]{0,95})(?![A-Za-z0-9_.:-])", text, re.IGNORECASE)
     if labeled:
         unique = list(dict.fromkeys(labeled))
         return unique[0] if len(unique) == 1 else None
-    candidates = [token for token in re.findall(r"(?<![A-Za-z0-9_.:-])([A-Za-z0-9][A-Za-z0-9_.:-]{0,95})(?![A-Za-z0-9_.:-])", text)
-                  if token[0].isalpha() and is_product_identifier(token)]
-    unique = list(dict.fromkeys(candidates))
-    return unique[0] if len(unique) == 1 else None
+    return None
 
 
 def _find_regions(text: str) -> list[str]:
@@ -295,8 +291,11 @@ def explicit_revision_slots(text: str) -> dict[str, object]:
     text = without_media_fields(text)
     start = r"(?:^|[，,；;。\n])\s*(?:请)?(?:把)?\s*"
     product = re.search(start + r"(?:商品|产品)\s*(?:改为|改成|修改为|修改成|换成|调整为|调整成|[:：=])\s*([^，,；;。\n]+)", text)
-    if product:
-        updates["product"] = product.group(1).strip()
+    identifier = re.search(start + r"(?:商品|产品)\s*(?:ID|编号)\s*(?:改为|改成|换成|[:：=])\s*([^，,；;。\n]+)", text, re.I)
+    if identifier:
+        updates["product_id"] = identifier.group(1).strip()
+    elif product:
+        updates.update(product=product.group(1).strip(), product_id=None)
     region = re.search(start + r"(?:地区|市场|国家)\s*(?:改为|改成|修改为|修改成|换成|调整为|调整成|[:：=])\s*([^，,；;。\n]+)", text)
     if region:
         raw = region.group(1).strip()
@@ -336,7 +335,6 @@ def _find_keyword(text: str) -> str | None:
         *REGION_ALIASES.keys(),
     ):
         cleaned = cleaned.replace(phrase, " ")
-    cleaned = re.sub(r"(?:人民币|美元|美金|[A-Z]{3}|¥|￥)?\s*\d+(?:\.\d+)?\s*(?:人民币|美元|美金|[A-Z]{3}|元)?", " ", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"[，,。；;、]", " ", cleaned)
     keyword = " ".join(cleaned.split()).strip(" ，,。；;的和并为给看")
     return keyword[:80] or None

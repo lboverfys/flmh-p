@@ -82,11 +82,11 @@ def build_workflow(
             if first_keyword is not None:
                 effective.setdefault("product", first_keyword)
         if plan.product_history_id is not None:
-            effective.setdefault("product", plan.product_history_id)
+            effective.setdefault("product_id", plan.product_history_id)
         if plan.product_detail_id is not None:
-            effective.setdefault("product", plan.product_detail_id)
+            effective.setdefault("product_id", plan.product_detail_id)
         if plan.product_daily_id is not None:
-            effective.setdefault("product", plan.product_daily_id)
+            effective.setdefault("product_id", plan.product_daily_id)
         effective.setdefault("budget_max", plan.budget_max)
         effective.setdefault("target_language", plan.target_language)
         price, local_prices = _query_price_limits(bound_queries)
@@ -794,8 +794,8 @@ def upgrade_slot_checkpoint(state: AgentState) -> AgentState:
     plan = state.get("plan", {})
     versions_in_state = state.get("slot_versions", {})
     if (not saved and not plan) or (
-        {"product_max_price", "target_language"} <= saved.keys()
-        and {"product_max_price", "target_language"} <= versions_in_state.keys()
+        set(SLOT_NAMES) <= saved.keys()
+        and set(SLOT_NAMES) <= versions_in_state.keys()
     ):
         return state
     queries = plan.get("queries", [])
@@ -812,7 +812,10 @@ def upgrade_slot_checkpoint(state: AgentState) -> AgentState:
             inferred["region"] = first_region
         inferred["product"] = first_keyword
     else:
-        inferred["product"] = plan.get("product_history_id") or plan.get("product_detail_id") or plan.get("product_daily_id")
+        inferred["product_id"] = plan.get("product_history_id") or plan.get("product_detail_id") or plan.get("product_daily_id")
+    # Old checkpoints used one field for free text and long catalog IDs.
+    if "product_id" not in saved and len(saved.get("product") or "") > 80:
+        saved = {**saved, "product": None}
     slots = normalize_slots({**inferred, **saved})
     versions = dict.fromkeys(SLOT_NAMES, 0) | state.get("slot_versions", {})
     dependencies = {name: {slot: snapshot.get(slot, versions[slot]) for slot in SLOT_DEPENDENCIES[name]}
