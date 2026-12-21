@@ -580,11 +580,21 @@ def build_workflow(
                 "content_input_snapshot": snapshot,
                 "conclusion_dependencies": _dependencies(state, "content_brief")}
 
+    def stale_facts() -> dict[str, Any]:
+        # A catalogue version can still be cached briefly after Java has rejected the exact snapshot.
+        return {
+            "decision_facts": {}, "selected_product": {}, "data_versions": {}, "binding_cache": {},
+            "product_results": [], "product_results_snapshot": "", "product_trends": {}, "product_creators": {},
+            "market_decision": {}, "query_cache": {}, "query_outcomes": {}, "decision_cache": {},
+            "knowledge_result": {}, "knowledge_cache_key": "", "rule_cache": {}, "reused_queries": [],
+            "content_brief": {}, "content_input_snapshot": "", "media_request": {}, "conclusion_dependencies": {},
+        }
+
     async def create_quote(state: AgentState) -> dict[str, Any]:
         try:
             return await request_quote(state)
         except ContentBusinessError as exc:
-            if exc.status == 409 and exc.code in {"QUOTE_NOT_CONFIRMABLE", "MEDIA_CONFIGURATION_CHANGED"}:
+            if exc.status == 409 and exc.code in {"QUOTE_NOT_CONFIRMABLE", "MEDIA_CONFIGURATION_CHANGED", "QUOTE_REFRESH_REQUIRED"}:
                 # Java may have persisted the quote before the Agent lost its receipt. Fence it before editing.
                 scope = {"runId": state["run_id"], "revision": state["revision"]}
                 closed = await tools.invalidate_quote(scope, None)
@@ -592,12 +602,17 @@ def build_workflow(
                     raise RuntimeError("replayed quote was not closed") from exc
                 return {"required_slots": ["quote"], "error": "原报价已失效或媒体配置已变化，请核对条件并重新报价。",
                         "business_code": exc.code, "budget_ok": False, "quote": {}, "idempotency_key": "",
-                        "confirmation_request": {}, "confirmed_quote": {}, "confirmation": {}}
+                        "confirmation_request": {}, "confirmed_quote": {}, "confirmation": {}, **stale_facts()}
             if exc.status == 409 and exc.code in {"PRODUCT_FACTS_CHANGED", "HANDOFF_SOURCE_INVALID", "BRIEF_DIGEST_MISMATCH", "RULE_EVIDENCE_CHANGED"}:
-                return {"error": "商品或原稿无法核对，请刷新后重新选择。", "required_slots": ["product_id"],
-                        "business_code": exc.code, "budget_ok": False, "quote": {}, "idempotency_key": "",
-                        "confirmation_request": {}, "confirmed_quote": {}, "confirmation": {},
-                        "decision_facts": {}, "selected_product": {}, "content_brief": {}, "data_versions": {}}
+                error, missing = {
+                    "PRODUCT_FACTS_CHANGED": ("商品事实已变化，请刷新后重新选择。", "product_id"),
+                    "HANDOFF_SOURCE_INVALID": ("原稿与商品或核验记录不匹配，请从已通过核验的成稿重新转交。", "quote"),
+                    "BRIEF_DIGEST_MISMATCH": ("简报摘要不一致，请重新生成简报和报价。", "quote"),
+                    "RULE_EVIDENCE_CHANGED": ("规则依据已变化，请重新检索并报价。", "quote"),
+                }[exc.code]
+                return {"error": error, "required_slots": [missing], "business_code": exc.code,
+                        "budget_ok": False, "quote": {}, "idempotency_key": "",
+                        "confirmation_request": {}, "confirmed_quote": {}, "confirmation": {}, **stale_facts()}
             if exc.status != 422 or exc.code not in {"BUDGET_EXCEEDED", "BUDGET_CURRENCY_MISMATCH"}:
                 raise
             amount = exc.code == "BUDGET_EXCEEDED"
@@ -657,6 +672,9 @@ def build_workflow(
                 or fact_reference(snapshot.get("product") or {}) != brief["facts"]
                 or any(verified.get(field) != reference[field] for field in
                        ("ruleVersion", "evidenceVersion", "corpusVersion", "retrievalSource", "draftDigest", "targetLanguage", "sourceTaskId", "sourceRunId"))):
+            closed = await tools.invalidate_quote(scope, None)
+            if closed.get("status") != "CANCELLED":
+                raise RuntimeError("inconsistent quote was not closed")
             raise ContentBusinessError(409, "PRODUCT_FACTS_CHANGED")
         amount = _quote_amount(quote)
         quote_id = _required_identifier(quote, "quoteId", "id", "quote_id")
@@ -715,9 +733,7 @@ def build_workflow(
                 raise
             return {"required_slots": ["quote"], "error": "报价失效或关键事实已变化，请刷新报价并再次确认。",
                     "business_code": exc.code, "budget_ok": False, "quote": {}, "idempotency_key": "",
-                    "confirmation": {}, "confirmed_quote": {}, "confirmation_request": {}, "media_request": {},
-                    "data_versions": {}, "decision_facts": {}, "selected_product": {}, "product_results": [],
-                    "content_brief": {}, "content_input_snapshot": ""}
+                    "confirmation": {}, "confirmed_quote": {}, "confirmation_request": {}, **stale_facts()}
         if (response.get("confirmed") is not True or response.get("quoteId") != quote_id or response.get("scope") != scope
                 or (response.get("snapshot") or {}).get("inputDigest") != state["quote"]["snapshot"]["inputDigest"]):
             raise RuntimeError("content service did not confirm the quote")
