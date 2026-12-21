@@ -19,7 +19,7 @@ from flmh_agent.domain.content import RULE_VERSION, ContentBusinessError, bind_b
 from flmh_agent.domain.media_production import MediaOptions, MediaProductionRequest, media_status, summarize_media
 from flmh_agent.domain.models import AgentPlan, AgentState, ContentBrief, ProductQuery, ReadDecision
 from flmh_agent.domain.routing import execution_route, next_read
-from flmh_agent.domain.planning import CREATOR_COUNT_TERMS, creative_requirements, explicit_product_id, find_product_currency, regional_currencies, request_amounts
+from flmh_agent.domain.planning import CREATOR_COUNT_TERMS, creative_requirements, explicit_product_id, find_product_currency, regional_currencies, request_amounts, requested_window
 from flmh_agent.domain.regions import request_regions
 from flmh_agent.domain.product_trend import compare_product_snapshots
 from flmh_agent.domain.selection import binding_issue, search_term
@@ -396,7 +396,8 @@ def build_workflow(
         if product_id and active_region and "product_currency" in state.get("slot_overrides", {}):
             currencies = regional_currencies(state["user_request"], state["plan"]["create_content"])
             currencies[slots["region"]] = slots.get("product_currency")
-        snapshot = _fingerprint({"queries": queries, "condition": state["user_request"] if adaptive else None,
+        days = requested_window(state["user_request"]) or next((q["trend_days"] for q in queries if q.get("trend_days")), 30)
+        snapshot = _fingerprint({"queries": queries, "days": days, "condition": state["user_request"] if adaptive else None,
                                  "product_id": product_id, "versions": versions, "currencies": currencies,
                                  "region": slots.get("region"), "currency": slots.get("product_currency"),
                                  "limit": slots.get("product_max_price")})
@@ -440,7 +441,6 @@ def build_workflow(
                 elif choice["versions"]["catalog"] != versions["catalog"]:
                     # Identity reviews and creator evidence can change without a new product metric.
                     query = choice["query"]
-                    days = next((q["trend_days"] for q in queries if q.get("trend_days")), 30)
                     try:
                         refreshed = await budget.run(lambda: _candidate_batch(
                             tools, [query], {"versions": versions, "days": days}))
@@ -479,7 +479,7 @@ def build_workflow(
             queries, tools, {} if single_read else state.get("query_cache", {}), budget=budget, repairs=repairs, statuses=statuses,
             batches_out=batches, bound=bound, decide=decide if adaptive else None, selection={"currency": slots.get("product_currency"),
                 "currencies": currencies, "versions": versions, "binding": binding_cache.get("key"),
-                "days": next((q["trend_days"] for q in queries if q.get("trend_days")), 30)})
+                "days": days})
         catalog_results: list[dict[str, Any]] = []
         trends: dict[str, Any] = {}
         creators: dict[str, Any] = {}

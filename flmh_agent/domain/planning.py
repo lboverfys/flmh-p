@@ -15,7 +15,10 @@ CONTENT_TERMS = ("文案", "口播", "脚本", "内容", "视频", "图片")
 BI_TERMS = ("销量", "销售额", "gmv", "增长", "排名", "top", "趋势", "机会分", "风险分", "排行榜", "类目统计", "数据分析")
 CREATOR_COUNT_TERMS = ("关联达人数", "关联达人数量")
 CREATOR_QUERY_TERMS = ("带货达人", "关联达人", "达人列表", "推荐达人", "达人")
-TREND_QUERY_TERMS = ("走势", "近30天趋势", "趋势图", "销售走势")
+TREND_QUERY_TERMS = ("走势", "趋势图")
+_WINDOW = re.compile(r"(?<![\d年月/.-])(?:最近|过去|近|last|past)?\s*(\d+)\s*(?:天|日(?!期)|days?\b)"
+                     r"(?=\s*(?:的)?(?:销售|销量|价格|单价|售价|商品|趋势|走势|增长|增速|涨幅|达人覆盖|trend|growth|coverage))"
+                     r"|(?:最近|过去|近|last|past)\s*(\d+)\s*(?:天|日(?!期)|days?\b)", re.I)
 RAG_INTENT_TERMS = (
     "知识库", "检索资料", "运营规范", "达人建联话术", "建联话术", "封号", "违禁词",
     "合规", "冷启动", "起号", "直播话术", "选品sop", "申诉", "佣金策略", "运营手册",
@@ -41,6 +44,23 @@ _BUDGET = re.compile(r"(?:创作|内容(?:生产)?|制作|生产)?预算(?:上�
 _PRICE = re.compile(r"(?:(?:商品|产品)?(?:价格|单价|售价|限价)|(?:商品|产品|选品|采购|购买)预算)(?:上限)?"
                     + _CHANGE + _LIMIT + "?" + _AMOUNT, re.I)
 _BARE_LIMIT = re.compile(_LIMIT + _AMOUNT, re.I)
+
+
+def requested_window(text: str) -> int | None:
+    request = without_media_fields(text)
+    if not any(term in request.casefold() for term in ("走势", "趋势", "增长", "涨幅", "增速", "覆盖", "trend", "growth", "coverage")):
+        return None
+    windows = {int(match[1] or match[2]) for match in _WINDOW.finditer(request)}
+    if not windows:
+        return None
+    if len(windows) != 1 or not 1 <= next(iter(windows)) <= 90:
+        raise ValueError("请指定一个 1 至 90 天的可比观测窗口")
+    return windows.pop()
+
+
+def wants_trend(text: str) -> bool:
+    return (any(term in text for term in TREND_QUERY_TERMS)
+            or ("趋势" in text or "trend" in text.casefold()) and requested_window(text) is not None)
 
 
 class Planner(Protocol):
@@ -78,7 +98,7 @@ class RuleBasedPlanner:
                              queries=[], create_content=False, content_type="", product_daily_id=daily_id, source="RULES")
         markets = request_regions(filters)
         explicit_kb = "知识库" in text or "检索资料" in text
-        wants_trend_dag = any(term in text for term in TREND_QUERY_TERMS)
+        wants_trend_dag = wants_trend(filters)
         wants_creators_dag = (any(term in text for term in CREATOR_QUERY_TERMS)
                               and not any(term in text for term in (*CREATOR_COUNT_TERMS, "达人覆盖")))
         compound_rag_and_search = has_rag_intent and not explicit_kb and (wants_trend_dag or wants_creators_dag or (bool(markets) and any(k in text for k in ("查", "找", "选品"))))
@@ -144,7 +164,7 @@ class RuleBasedPlanner:
                     query_id="q_trend",
                     depends_on=["q_catalog"],
                     product_id_from_query="q_catalog",
-                    trend_days=30,
+                    trend_days=requested_window(filters) or 30,
                 ))
             if wants_creators_dag and len(queries) < self.max_queries:
                 queries.append(ProductQuery(
@@ -396,8 +416,12 @@ def original_query_terms(text: str, slots: Mapping[str, object], queries: list[P
     price = request_amounts(request, create_content).get("product_max_price")
     local_prices = any(limit is not None for _, limit in regional.values())
     quoted = re.findall(r'[“「"‘]([^”」"’]{1,80})[”」"’]', request)
+    window = requested_window(request) if any(q.tool_kind == "product_trend" for q in queries) else None
     result = []
     for query in queries:
+        if query.tool_kind == "product_trend" and window is not None:
+            result.append(query.model_copy(update={"trend_days": window}))
+            continue
         if query.tool_kind != "product_search":
             result.append(query)
             continue
@@ -428,12 +452,12 @@ def _find_keyword(text: str) -> str | None:
     if len(quoted) == 1 and quoted[0].strip():
         return quoted[0].strip()
     cleaned = _BARE_LIMIT.sub(" ", _BUDGET.sub(" ", _PRICE.sub(" ", text)))
-    cleaned = re.sub(_REGION_NAME, " ", _BCP47_TAG.sub(" ", cleaned))
+    cleaned = re.sub(_REGION_NAME, " ", _BCP47_TAG.sub(" ", _WINDOW.sub(" ", cleaned)))
     for phrase in (
         "请帮我", "请给我", "分析", "挑选", "市场", "地区", "先查", "先搜", "帮我", "给我", "帮忙", "请问", "请", "在", "查找", "查询", "搜索", "查", "找",
         "生成", "制作", "写一段", "写一份", "写个", "写", "比较", "对比", "选品并", "选品", "商品", "产品",
         "文案", "口播", "脚本", "内容", "视频", "图片", "一份", "一款", "带货达人", "关联达人", "带货", "看看", "最近", "新品", "爆品", "热门", "推荐", "预算", "最多", "不超过", "不高于", "并且", "以及", "并",
-        "销量趋势", "近30天趋势", "趋势图", "销售趋势", "走势", "趋势", "达人覆盖率", "达人覆盖", "增长率", "增速", "涨幅",
+        "销量趋势", "趋势图", "销售趋势", "销售走势", "销量走势", "价格走势", "价格趋势", "走势", "趋势", "达人覆盖率", "达人覆盖", "增长率", "增速", "涨幅",
         *(item[0] for item in _LANGUAGE_ALIASES),
     ):
         cleaned = cleaned.replace(phrase, " ")

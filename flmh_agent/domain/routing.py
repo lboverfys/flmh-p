@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping
 from typing import Any, Protocol
@@ -7,7 +8,7 @@ from typing import Any, Protocol
 from .models import AgentPlan, ProductQuery, ReadDecision
 from .planning import (
     CONTENT_TERMS, CREATOR_COUNT_TERMS, CREATOR_QUERY_TERMS, DAILY_TERMS, HISTORY_TERMS,
-    RAG_INTENT_TERMS, TREND_QUERY_TERMS, Planner, RuleBasedPlanner, explicit_product_id,
+    RAG_INTENT_TERMS, Planner, RuleBasedPlanner, explicit_product_id, requested_window, wants_trend,
 )
 from .regions import request_regions
 
@@ -40,17 +41,16 @@ class AdaptivePlanner:
             if any(term in text.casefold() for term in (*DAILY_TERMS, *CREATOR_COUNT_TERMS)):
                 return await self.rules.plan(text, slots)
             creators = any(term in text for term in CREATOR_QUERY_TERMS)
-            trend = any(term in text for term in TREND_QUERY_TERMS)
+            trend = wants_trend(text)
             if not creators and not trend:
                 if any(term in text.casefold() for term in HISTORY_TERMS):
                     return await self.rules.plan(text, slots)
                 return AgentPlan(summary="直接读取明确编号的商品事实。", queries=[], product_detail_id=identifier,
                                  create_content=False, content_type="", source="RULES")
-            if (not slots.get("product_id") and slots.get("product_max_price") is None
-                    and not request_regions(text) and not slots.get("region")):
+            if len(request_regions(text)) <= 1:
                 reads = []
                 if trend:
-                    reads.append(ProductQuery(tool_kind="product_trend", product_id=identifier, trend_days=30))
+                    reads.append(ProductQuery(tool_kind="product_trend", product_id=identifier, trend_days=requested_window(text) or 30))
                 if creators:
                     reads.append(ProductQuery(tool_kind="product_creators", product_id=identifier, creator_limit=20))
                 return AgentPlan(summary="按明确编号读取商品关联数据。", queries=reads,
@@ -78,7 +78,10 @@ class AdaptivePlanner:
         if not self.model and conditional and not content and (_HAS_MATCH.search(text) or _GROWTH.search(text)):
             initial = re.split(r"[,，;；]?\s*(?:如果|若)", text, maxsplit=1)[0].strip()
             if initial:
-                suffix = "的走势" if _GROWTH.search(text) or any(t in text for t in TREND_QUERY_TERMS) else ""
+                suffix = ""
+                if _GROWTH.search(text) or wants_trend(text):
+                    days = requested_window(text)
+                    suffix = f"近{days}天走势" if days and not requested_window(initial) else "的走势"
                 if any(t in text for t in CREATOR_QUERY_TERMS):
                     suffix += "关联达人"
                 return await self.rules.plan(initial + suffix, slots)
@@ -101,6 +104,8 @@ class AdaptivePlanner:
 def execution_route(plan: AgentPlan, request: str) -> dict[str, str]:
     if plan.queries and (_CONDITIONAL.search(request) or _EMPTY_ALTERNATIVE.search(request)):
         return {"mode": "REACT", "reason": "后续只读查询取决于实际观测，每次只选择一个已校验的动作。"}
+    if plan.queries and all(q.product_id and q.region for q in plan.queries):
+        return {"mode": "DAG", "reason": "先核对指定市场的商品资格，再按同一编号查询关联事实。"}
     if plan.product_daily_id:
         return {"mode": "DAG", "reason": "先核对商品来源，再读取该来源的日统计。"}
     if len(plan.queries) > 1 or plan.queries and plan.knowledge_query:
@@ -115,7 +120,9 @@ def observation(result: Mapping[str, Any]) -> dict[str, Any]:
     if result.get("_kind") == "product_trend":
         summary = result.get("summary") or {}
         return {"kind": "trend", "salesGrowthRate": summary.get("salesGrowthRate"),
-                "validPoints": (summary.get("salesWindow") or {}).get("validPoints")}
+                "validPoints": (summary.get("salesWindow") or {}).get("validPoints"),
+                "priceChangeRate": summary.get("priceChangeRate"),
+                "priceValidPoints": (summary.get("priceWindow") or {}).get("validPoints")}
     if result.get("_kind") == "product_creators":
         return {"kind": "creators", "displayed": len(result.get("creators") or [])}
     market = result.get("market") or {}
@@ -147,16 +154,23 @@ async def next_read(planner: Planner, request: str, source: str, available: Mapp
         if choice.action == "read" and choice.query_id not in available:
             raise ValueError("READ_ACTION_NOT_ALLOWED")
         return choice
-    if _GROWTH.search(request):
+    if growth := _GROWTH.search(request):
         trend = next((row for row in observed.values() if row["kind"] == "trend"), None)
         if not trend:
             for name, query in available.items():
                 if query.get("tool_kind") == "product_trend":
                     return ReadDecision(action="read", query_id=name, reason="先核对走势是否满足继续查询的条件。")
-        elif trend["salesGrowthRate"] is not None and (trend["validPoints"] or 0) >= 2:
-            if trend["salesGrowthRate"] <= 0:
-                return ReadDecision(action="finish", reason="已观测的销量没有增长，不执行条件分支。")
-            return ReadDecision(action="read", query_id=next(iter(available)), reason="有销量增长证据，继续读取指定数据。")
+        else:
+            price = any(term in growth[0] for term in ("价格", "单价", "售价"))
+            if price and "销量" in growth[0]:
+                return ReadDecision(action="clarify", reason="请明确按价格还是销量判断增长。")
+            label = "价格" if price else "销量"
+            rate = trend["priceChangeRate" if price else "salesGrowthRate"]
+            points = trend["priceValidPoints" if price else "validPoints"]
+            if type(rate) in (int, float) and math.isfinite(rate) and type(points) is int and points >= 2:
+                if rate <= 0:
+                    return ReadDecision(action="finish", reason=f"已观测的{label}没有增长，不执行条件分支。")
+                return ReadDecision(action="read", query_id=next(iter(available)), reason=f"有{label}增长证据，继续读取指定数据。")
     elif _HAS_MATCH.search(request) and first.get("kind") == "catalog":
         if first["matches"]:
             return ReadDecision(action="read", query_id=next(iter(available)), reason="已有合格候选，继续受约束的关联查询。")
