@@ -92,11 +92,15 @@ class AgentApplication:
             original = previous.values.get("initial_request_fingerprint", previous.values.get("request_fingerprint"))
             if original != fingerprint:
                 raise RunConflictError("run_id already belongs to a different request")
+            if tuple(previous.next) == ("create_quote",) and previous.values.get("run_id") == run_id:
+                async with self._tool_session() as tools:
+                    result = await self._graph(tools).ainvoke(None, config=graph_config, **self._production_checkpoint_options())
+                return _response(run_id, result)
             return _snapshot_response(run_id, previous)
         state["initial_request_fingerprint"] = state["request_fingerprint"] = fingerprint
         async with self._tool_session() as tools:
             graph = self._graph(tools)
-            result = await graph.ainvoke(state, config=graph_config)
+            result = await graph.ainvoke(state, config=graph_config, **self._production_checkpoint_options())
         return _response(run_id, result)
 
     async def start_new(self, request: Mapping[str, Any], *, identity: UserIdentity | None = None) -> dict[str, Any]:
@@ -344,7 +348,7 @@ class AgentApplication:
                 state.update(quote={}, confirmation_request={}, budget_ok=False, confirmation={}, idempotency_key="")
                 graph = self._graph(tools)
                 await graph.aupdate_state(graph_config, state, as_node=START)
-                result = await graph.ainvoke(None, config=graph_config)
+                result = await graph.ainvoke(None, config=graph_config, **self._production_checkpoint_options())
             return _response(run_id, result)
 
     async def _refresh_task(self, run_id: str, snapshot: Any) -> dict[str, Any]:
