@@ -263,6 +263,9 @@ class AgentApplication:
             currency = values.get("budget_currency_override") if user_request == values["user_request"] else None
             if "budget_max" in money:
                 currency = find_budget_currency(text, create_content=plan["create_content"]) or currency
+                if currency and "budget_currency" not in updates:
+                    updates["budget_currency"] = currency
+                    overrides["budget_currency"] = currency
             if (not contextual_media_edit and user_request == values["user_request"]
                     and overrides == values.get("slot_overrides", {}) and currency == values.get("budget_currency_override")):
                 return _snapshot_response(run_id, previous)
@@ -301,7 +304,7 @@ class AgentApplication:
                     if text and not (explicit_slots or explicit_media or revision.slot_updates or media_updates
                                      or re.fullmatch(r"(?:请)?(?:重跑|重试)(?:失败的?)?(?:图片|视频|媒体|任务|节点|子图|流程)?[。！!]?", text)):
                         raise ValueError("media revision requires explicit product, region, price, budget or media fields; arbitrary text is not a video prompt")
-                    updates = {**explicit_slots, **revision.slot_updates}
+                    updates = {**explicit_slots, **updates}
                     media_updates = {**explicit_media, **media_updates}
                     if not quoted_request:
                         media_updates = {**plan.get("media_options", {}), **media_updates}
@@ -406,11 +409,8 @@ class AgentApplication:
                 budget = slots.get("budget_max")
             if budget is None:
                 budget = plan.get("budget_max")
-            if budget is None:
-                budget = 20
-            budget_num = float(budget)
-            if budget_num < 0.01:
-                raise ValueError("budget_max must be at least 0.01")
+            budget_num = normalize_slots({"budget_max": budget})["budget_max"]
+            budget_currency = req.get("budget_currency", plan.get("budget_currency"))
             aspect_ratio = str(req.get("aspect_ratio") or "9:16")
             if aspect_ratio not in {"1:1", "3:4", "4:3", "9:16", "16:9"}:
                 raise ValueError("aspect_ratio must be one of 1:1, 3:4, 4:3, 9:16, 16:9")
@@ -438,7 +438,8 @@ class AgentApplication:
                 " ",
                 str(req.get("video_prompt") or f"围绕 {clean_title} 拍摄短视频展示画面 卖点参考 {compact_script}"),
             ).strip()[:600]
-            slot_updates: dict[str, Any] = {"product_id": product_id, "region": region, "budget_max": budget_num}
+            slot_updates: dict[str, Any] = {"product_id": product_id, "region": region, "budget_max": budget_num,
+                                            "budget_currency": budget_currency}
             slot_updates.update(product_currency=selected.get("currency"), product_max_price=slots.get("product_max_price"))
             lang = req.get("target_language") or slots.get("target_language") or plan.get("target_language")
             if lang:
@@ -447,7 +448,8 @@ class AgentApplication:
             media_user_request = (
                 f"为{region}商品 {product_id} 制作图片和视频，"
                 f"图片提示词：{image_prompt}，视频提示词：{video_prompt}，"
-                f"比例：{aspect_ratio}，时长：{duration}秒，创作预算{budget_num:g}"
+                f"比例：{aspect_ratio}，时长：{duration}秒"
+                + (f"，创作预算{budget_num:g}" if budget_num is not None else "")
             )
         self._validate_run_id(new_run_id)
         async with self._run_scope(new_run_id, user):
@@ -670,7 +672,8 @@ def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
         first = interrupts[0]
         action = getattr(first, "value", first)
     values = upgrade_slot_checkpoint({key: value for key, value in result.items() if key != "__interrupt__"})
-    pending_confirmation = bool(action or values.get("confirmation_request") and not values.get("confirmation"))
+    pending_confirmation = bool(not values.get("required_slots") and values.get("budget_ok")
+                                and (action or values.get("confirmation_request") and not values.get("confirmation")))
     plan = values.get("plan") or {}
     product_results = values.get("product_results") or []
     products = [
@@ -704,7 +707,8 @@ def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
         "productDetail": values.get("product_detail", {}),
         "productDaily": values.get("product_daily", {}),
         "contentBrief": values.get("content_brief", {}),
-        "quote": values.get("quote", {}),
+        "quote": {} if values.get("required_slots") else values.get("quote", {}),
+        "businessCode": values.get("business_code") or None,
         "contentTask": values.get("content_task", {}),
         "taskStatus": values.get("task_status", {}),
         **({"sourceRunId": values["source_run_id"], "sourceTaskId": values["source_task_id"],
@@ -713,7 +717,7 @@ def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
         "mediaRun": values.get("media_run", {}),
         "mediaStatus": values.get("media_status", {}),
         "mediaOriginRun": values.get("media_origin_run", {}),
-        "confirmationRequest": action or values.get("confirmation_request"),
+        "confirmationRequest": (action or values.get("confirmation_request")) if pending_confirmation else None,
         "summary": values.get("summary", ""),
         "error": values.get("error", ""),
         "biResult": values.get("bi_result", {}),

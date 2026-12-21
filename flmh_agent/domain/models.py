@@ -170,6 +170,7 @@ class SlotUpdates(TypedDict, total=False):
     product_max_price: SlotAmount | None
     target_language: str | None
     budget_max: SlotAmount | None
+    budget_currency: str | None
 
 
 class AgentInput(BaseModel):
@@ -258,6 +259,7 @@ class AgentState(TypedDict, total=False):
     confirmation_request: dict[str, Any]
     request_fingerprint: str
     required_slots: list[str]
+    business_code: str
     revision: int
     slot_versions: dict[str, int]
     slot_overrides: dict[str, Any]

@@ -10,7 +10,7 @@ from .models import ProductLookupQuery
 
 PRODUCT_SLOTS = ("product", "product_id", "region", "product_max_price", "product_currency")
 CONTENT_SLOTS = (*PRODUCT_SLOTS, "target_language")
-SLOT_NAMES = (*PRODUCT_SLOTS, "target_language", "budget_max")
+SLOT_NAMES = (*PRODUCT_SLOTS, "target_language", "budget_max", "budget_currency")
 INVALIDATION_ORDER = (
     "product_results", "product_trends", "product_creators", "selected_product", "content_brief", "quote", "confirmation",
     "confirmed_quote", "content_task", "task_status", "summary", "product_history", "product_detail",
@@ -55,6 +55,7 @@ def normalize_slots(values: dict[str, Any] | None = None) -> dict[str, Any]:
         "product_max_price": None,
         "target_language": None,
         "budget_max": None,
+        "budget_currency": None,
     }
     for name in SLOT_NAMES:
         if name not in source:
@@ -62,9 +63,9 @@ def normalize_slots(values: dict[str, Any] | None = None) -> dict[str, Any]:
         value = source[name]
         if name == "product_id":
             normalized[name] = ProductLookupQuery(product_id=value).product_id if value is not None else None
-        elif name == "product_currency":
+        elif name in {"product_currency", "budget_currency"}:
             if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z]{3}", value)):
-                raise ValueError("product_currency must be a three-letter currency code")
+                raise ValueError(f"{name} must be a three-letter currency code")
             normalized[name] = value.upper() if value else None
         elif name == "product":
             if value is not None and not isinstance(value, str):

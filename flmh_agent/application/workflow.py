@@ -49,7 +49,7 @@ def build_workflow(
         normalized = normalize_slots(overrides)
         request_changed = state.get("last_user_request", state["user_request"]) != state["user_request"]
         edited = {key for key in updates if key not in prior_overrides or overrides[key] != prior_overrides[key]}
-        keep_plan = bool(previous_plan and not request_changed and edited <= {"budget_max", "product_max_price", "target_language"})
+        keep_plan = bool(previous_plan and not request_changed and edited <= {"budget_max", "budget_currency", "product_max_price", "target_language"})
         media_context = state.get("media_revision_context")
         if media_context:
             plan = AgentPlan.model_validate({
@@ -90,6 +90,7 @@ def build_workflow(
         if plan.product_daily_id is not None:
             effective.setdefault("product_id", plan.product_daily_id)
         effective.setdefault("budget_max", plan.budget_max)
+        effective.setdefault("budget_currency", plan.budget_currency)
         effective.setdefault("target_language", plan.target_language)
         price, local_prices = _query_price_limits(bound_queries)
         effective.setdefault("product_max_price", price)
@@ -140,6 +141,7 @@ def build_workflow(
             "summary": "",
             "bi_result": {},
             "required_slots": [],
+            "business_code": "",
             "query_failures": {},
             "reused_queries": [],
             "knowledge_result": state.get("knowledge_result", {}) if plan.knowledge_query else {},
@@ -326,11 +328,15 @@ def build_workflow(
         try:
             return await request_quote(state)
         except ContentBusinessError as exc:
-            if exc.status == 422 and exc.code == "BUDGET_EXCEEDED":
-                return {"required_slots": ["budget_max"], "error": "创作费超过预算上限，请调整生产预算。", "budget_ok": False}
-            if exc.status == 422 and exc.code == "BUDGET_CURRENCY_MISMATCH":
-                return {"required_slots": ["budget_currency"], "error": "预算与创作费币种不一致，请修订预算币种。", "budget_ok": False}
-            raise
+            if exc.status != 422 or exc.code not in {"BUDGET_EXCEEDED", "BUDGET_CURRENCY_MISMATCH"}:
+                raise
+            amount = exc.code == "BUDGET_EXCEEDED"
+            return {
+                "required_slots": ["budget_max" if amount else "budget_currency"],
+                "error": "创作费超过预算上限，请调整生产预算。" if amount else "预算与创作费币种不一致，请修订预算币种。",
+                "business_code": exc.code, "budget_ok": False, "quote": {}, "idempotency_key": "",
+                "confirmation_request": {}, "confirmation": {}, "confirmed_quote": {},
+            }
 
     async def request_quote(state: AgentState) -> dict[str, Any]:
         product = state["selected_product"]
@@ -368,7 +374,8 @@ def build_workflow(
             dependencies["media_request"] = dict(dependencies["quote"])
         if budget_currency and quote.get("currency") != budget_currency:
             raise ContentBusinessError(422, "BUDGET_CURRENCY_MISMATCH")
-        within_budget = budget is None or amount <= Decimal(str(budget))
+        if budget is None or amount > Decimal(str(budget)):
+            raise ContentBusinessError(422, "BUDGET_EXCEEDED")
         prompt = {
             "kind": "budget_confirmation",
             "quoteId": quote_id,
@@ -384,8 +391,8 @@ def build_workflow(
             "planSource": state["plan"].get("source"),
         }
         return {
-            "quote": dict(quote), "budget_ok": within_budget, "idempotency_key": quote_id,
-            "confirmation_request": prompt if within_budget else {},
+            "quote": dict(quote), "budget_ok": True, "idempotency_key": quote_id,
+            "confirmation_request": prompt,
             "media_request": media_request,
             "conclusion_dependencies": dependencies,
         }
@@ -836,7 +843,7 @@ def _bind_plan_slots(plan: AgentPlan, explicit: dict[str, Any], *, currency: str
            if key in {"product_detail_id", "product_daily_id", "product_history_id"} and value},
         "target_language": explicit.get("target_language", plan.target_language),
         "budget_max": explicit.get("budget_max", plan.budget_max),
-        "budget_currency": currency or plan.budget_currency,
+        "budget_currency": explicit.get("budget_currency", currency or plan.budget_currency),
     })
 
 
@@ -866,6 +873,7 @@ def upgrade_slot_checkpoint(state: AgentState) -> AgentState:
         "product_max_price": price,
         "target_language": plan.get("target_language"),
         "budget_max": plan.get("budget_max"),
+        "budget_currency": plan.get("budget_currency"),
     }
     if queries:
         first_region = next((query.get("region") for query in queries if query.get("region")), None)
