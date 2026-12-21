@@ -10,7 +10,7 @@ TREND_METRICS = ("sales7d", "relatedAuthorCount")
 
 
 def compare_product_snapshots(metrics: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Compare same-source count snapshots; historical currency is unavailable."""
+    """Compare counts within this history page. Ingestion order is only a pagination cursor."""
     if len(metrics) < 2:
         return {"status": "INSUFFICIENT_SNAPSHOTS", "changes": {}, "unavailableMetrics": list(TREND_METRICS)}
 
@@ -20,8 +20,14 @@ def compare_product_snapshots(metrics: Sequence[Mapping[str, Any]]) -> dict[str,
         if captured_at is None:
             return {"status": "INVALID_TIMESTAMP", "changes": {}, "unavailableMetrics": list(TREND_METRICS)}
         previous = samples.get(captured_at)
-        if previous is None or _version(metric) > _version(previous):
-            samples[captured_at] = metric
+        if previous is not None:
+            old, new = previous.get("sourceVersion"), metric.get("sourceVersion")
+            if (type(old) is not int or type(new) is not int or old == new
+                    or metric.get("source") != previous.get("source")):
+                return {"status": "AMBIGUOUS_ORDER", "changes": {}, "unavailableMetrics": list(TREND_METRICS)}
+            if new < old:
+                continue
+        samples[captured_at] = metric
 
     ordered = sorted(samples.items(), key=lambda item: item[0])
     if len(ordered) < 2:
@@ -45,6 +51,9 @@ def compare_product_snapshots(metrics: Sequence[Mapping[str, Any]]) -> dict[str,
     if sources[0] != sources[1]:
         return {**observation, "status": "SOURCE_CHANGED", "changes": {},
                 "unavailableMetrics": list(TREND_METRICS)}
+    old, new = previous.get("sourceVersion"), current.get("sourceVersion")
+    if type(old) is int and type(new) is int and new <= old:
+        return {**observation, "status": "AMBIGUOUS_ORDER", "changes": {}, "unavailableMetrics": list(TREND_METRICS)}
     changes: dict[str, dict[str, float | None]] = {}
     unavailable: list[str] = []
     for name in TREND_METRICS:
@@ -78,11 +87,6 @@ def _parse_timestamp(value: Any) -> datetime | None:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         return None
     return parsed.astimezone(timezone.utc)
-
-
-def _version(metric: Mapping[str, Any]) -> int:
-    value = metric.get("metricVersion")
-    return value if isinstance(value, int) and not isinstance(value, bool) else -1
 
 
 def _number(value: Any) -> float | None:

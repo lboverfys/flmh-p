@@ -851,13 +851,13 @@ def build_workflow(
                     lines.append(f"{row.get('capturedAt')}：{count if count is not None else '未提供'}；来源：{row.get('source')} / {row.get('sourceRef')}。")
                 change = trend['changes'].get('relatedAuthorCount')
                 if change is not None:
-                    lines.append(f"最近两次同来源观测相差 {change['delta']:g} 人。")
+                    lines.append(f"本页最近两次同来源观测相差 {change['delta']:g} 人。")
                 return {"summary": "\n".join(lines)}
-            lines = [f"商品 {plan['product_history_id']} 返回 {len(metrics)} 条指标快照，按指标版本倒序。",
+            lines = [f"商品 {plan['product_history_id']} 返回 {len(metrics)} 条指标快照，按入库版本倒序，差值仅比较本页可核对的观测。",
                      f"商品来源：{product.get('source') if product.get('source') is not None else '未提供'}；"
                      f"商品来源引用：{product.get('sourceRef') if product.get('sourceRef') is not None else '未提供'}。",
                      "这些是来源采集快照，不是逐日统计；快照差值按实际采集时间计算，不外推日增长率。",
-                     "salesAmount7d：逐快照未保存币种，不计算金额变化。"]
+                     "salesAmount7d 按各次观测币种展示，缺失币种保持未知，不计算金额变化。"]
             if trend["status"] == "AVAILABLE":
                 lines.append(f"观察区间：{trend['previousCapturedAt']} 至 {trend['currentCapturedAt']}，"
                              f"实际间隔 {trend['elapsedHours']:.2f} 小时。")
@@ -872,6 +872,8 @@ def build_workflow(
                 lines.append("历史样本不足两次，无法计算快照差值。")
             elif trend["status"] == "NO_ELAPSED_INTERVAL":
                 lines.append("最新快照只有同一采集时间，无法计算快照差值。")
+            elif trend["status"] == "AMBIGUOUS_ORDER":
+                lines.append("来源版本和采集时间无法确定唯一先后顺序，未计算差值。")
             elif trend["status"] == "INVALID_TIMESTAMP":
                 lines.append("快照时间无效，无法计算快照差值。")
             elif trend["status"] == "MISSING_SOURCE":
@@ -881,8 +883,9 @@ def build_workflow(
             else:
                 lines.append("两条最新快照均缺少可比较的销量或关联达人指标。")
             for metric in metrics:
-                observed = {name: metric.get(name) for name in ("price", "sales7d", "salesAmount7d", "trendScore")}
-                lines.append(f"版本 {metric['metricVersion']}；采集时间：{metric.get('capturedAt')}；"
+                observed = {name: metric.get(name) for name in ("price", "observedCurrency", "sales7d", "salesAmount7d", "trendScore")}
+                version = metric.get("sourceVersion")
+                lines.append(f"入库版本 {metric['metricVersion']}，来源版本 {version if version is not None else '未提供'}；采集时间：{metric.get('capturedAt')}；"
                              f"指标：{json.dumps(observed, ensure_ascii=False)}；"
                              f"来源：{metric.get('source') if metric.get('source') is not None else '未提供'}；"
                              f"来源引用：{metric.get('sourceRef') if metric.get('sourceRef') is not None else '未提供'}。")

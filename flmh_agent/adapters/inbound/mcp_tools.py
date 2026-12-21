@@ -106,7 +106,7 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         history = await gateway.get_product_history(product_id, limit=30)
         if history.get("code") == "PRODUCT_NOT_FOUND":
             return history
-        fields = ("metricVersion", "capturedAt", "source", "sourceRef", "relatedAuthorCount")
+        fields = ("metricVersion", "sourceVersion", "capturedAt", "source", "sourceRef", "relatedAuthorCount")
         return {"product": history["product"], "scope": "PRODUCT_RELATED_AUTHOR_COUNTS",
                 "nextBeforeVersion": history.get("nextBeforeVersion"),
                 "metrics": [{key: row.get(key) for key in fields} for row in history["metrics"]]}
