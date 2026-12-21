@@ -19,7 +19,7 @@ from flmh_agent.domain.content import RULE_VERSION, ContentBusinessError, bind_b
 from flmh_agent.domain.media_production import MediaOptions, MediaProductionRequest, media_status, summarize_media
 from flmh_agent.domain.models import AgentPlan, AgentState, ContentBrief, ProductQuery, ReadDecision
 from flmh_agent.domain.routing import execution_route, next_read
-from flmh_agent.domain.planning import CREATOR_COUNT_TERMS, creative_requirements, explicit_product_id, find_product_currency, regional_currencies
+from flmh_agent.domain.planning import CREATOR_COUNT_TERMS, creative_requirements, explicit_product_id, find_product_currency, regional_currencies, request_amounts
 from flmh_agent.domain.regions import request_regions
 from flmh_agent.domain.product_trend import compare_product_snapshots
 from flmh_agent.domain.selection import binding_issue, search_term
@@ -74,14 +74,16 @@ def build_workflow(
             plan = AgentPlan.model_validate(previous_plan)
         else:
             plan = await planner.plan(state["user_request"], {k: v for k, v in overrides.items() if k != "region" or v})
-        if plan.queries and not all(query.product_id for query in plan.queries):
-            supplied_id = explicit_product_id(state["user_request"], overrides)
-            if supplied_id:
+        direct_id = plan.product_detail_id or plan.product_history_id or plan.product_daily_id
+        only_ids = bool(plan.queries) and all(query.product_id for query in plan.queries)
+        supplied_id = explicit_product_id(state["user_request"], overrides)
+        if supplied_id and (direct_id or plan.queries):
+            regions = request_regions(state["user_request"])
+            if len(regions) == 1:
+                overrides.setdefault("region", regions[0])
+            if not only_ids and plan.queries:
                 overrides["product_id"] = supplied_id
-                regions = request_regions(state["user_request"])
-                if len(regions) == 1:
-                    overrides.setdefault("region", regions[0])
-                normalized = normalize_slots(overrides)
+            normalized = normalize_slots(overrides)
         explicit = {key: normalized[key] for key in overrides}
         plan = _bind_plan_slots(plan, explicit, currency=state.get("budget_currency_override"),
                                 previous_region=state.get("slot_values", {}).get("region"))
@@ -89,7 +91,13 @@ def build_workflow(
         _validate_plan_content(plan)
         route = execution_route(plan, state["user_request"])
         effective = dict(overrides)
-        if plan.queries and all(query.product_id for query in plan.queries):
+        if direct_id or only_ids:
+            # A direct ID lookup has no catalog filter from which to recover an explicit unit-price cap.
+            amounts = request_amounts(state["user_request"], plan.create_content)
+            effective.setdefault("product_max_price", amounts.get("product_max_price"))
+            if not plan.create_content:
+                effective.setdefault("region", None)
+        if only_ids:
             identifiers = {query.product_id for query in plan.queries}
             if len(identifiers) == 1:
                 effective.setdefault("product_id", next(iter(identifiers)))
@@ -190,7 +198,6 @@ def build_workflow(
             result["execution_batches"] = []
             result["product_results_snapshot"] = ""
             result["data_versions"] = {}
-        direct_id = plan.product_detail_id or plan.product_history_id or plan.product_daily_id
         if (plan.queries or direct_id) and "region" in explicit and not explicit["region"]:
             result.update(required_slots=["region"], error="已清空目标市场，请指定新市场后再查询。")
         elif (direct_id or plan.queries and all(q.product_id for q in plan.queries)) and (
