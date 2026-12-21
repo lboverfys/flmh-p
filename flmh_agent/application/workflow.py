@@ -18,6 +18,7 @@ from flmh_agent.domain.media_production import MediaOptions, MediaProductionRequ
 from flmh_agent.domain.models import AgentPlan, AgentState, ContentBrief, ProductQuery
 from flmh_agent.domain.planning import CREATOR_COUNT_TERMS, request_amounts
 from flmh_agent.domain.product_trend import compare_product_snapshots
+from flmh_agent.domain.selection import binding_issue
 from flmh_agent.domain.slots import (
     INVALIDATION_ORDER, SLOT_NAMES, SLOT_DEPENDENCIES,
     default_language_for_region, invalidated_conclusions, normalize_slots, slot_changes,
@@ -176,6 +177,8 @@ def build_workflow(
         if state.get("product_detail"):
             return {}
         detail = dict(await tools.get_product_detail(state["plan"]["product_detail_id"]))
+        if not detail.get("product"):
+            return {"required_slots": ["product_id"], "error": "指定商品不存在，请重新选择商品。"}
         return {"product_detail": detail,
                 "conclusion_dependencies": _dependencies(state, "product_detail")}
 
@@ -184,6 +187,8 @@ def build_workflow(
             return {}
         product_id = state["plan"]["product_daily_id"]
         detail = await tools.get_product_detail(product_id)
+        if not detail.get("product"):
+            return {"required_slots": ["product_id"], "error": "指定商品不存在，请重新选择商品。"}
         source = detail["product"]["source"]
         if not isinstance(source, str) or not source.strip():
             raise ValueError("product source is required for daily statistics")
@@ -213,14 +218,26 @@ def build_workflow(
 
     async def search_products(state: AgentState) -> dict[str, Any]:
         queries = state["plan"]["queries"]
-        snapshot = _fingerprint(queries)
+        slots = state["slot_values"]
+        product_id = slots.get("product_id")
+        snapshot = _fingerprint({"queries": queries, "product_id": product_id,
+                                 "region": slots.get("region"), "currency": slots.get("product_currency")})
         if state.get("product_results") and state.get("product_results_snapshot") == snapshot:
             return {
                 "reused_queries": [query.get("query_id") or f"query-{index}" for index, query in enumerate(queries, 1)],
                 "execution_batches": state.get("execution_batches") or [[query.get("query_id") or f"query-{index}" for index, query in enumerate(queries, 1)]],
             }
+        bound = None
+        if product_id:
+            detail = await tools.get_product_detail(product_id)
+            bound = detail.get("product")
+            issue = binding_issue(bound, slots)
+            if issue:
+                return {"selected_product": {}, "product_results": [], "product_results_snapshot": "",
+                        "required_slots": ["product_id"], "error": f"{issue}，请重新选择商品。尚未报价。"}
         batches: list[list[str]] = []
-        raw_results, cache, reused, failures = await _layered_search(queries, tools, state.get("query_cache", {}), batches_out=batches)
+        raw_results, cache, reused, failures = await _layered_search(
+            queries, tools, state.get("query_cache", {}), batches_out=batches, bound=bound)
         catalog_results: list[dict[str, Any]] = []
         trends: dict[str, Any] = {}
         creators: dict[str, Any] = {}
@@ -247,14 +264,15 @@ def build_workflow(
                 "conclusion_dependencies": dependencies}
 
     def select_product(state: AgentState) -> dict[str, Any]:
-        product_slot = state.get("slot_overrides", {}).get("product")
-        selected = state.get("selected_product")
-        if not selected:
-            selected = next((product for result in state["product_results"] for product in _extract_products(result)
-                             if not product_slot or product.get("id") == product_slot or product_slot in product.get("title", "")), None)
+        product_id = state["slot_values"].get("product_id")
+        selected = next((product for result in state["product_results"] for product in _extract_products(result)
+                         if not product_id or product.get("id") == product_id), None)
+        if product_id:
+            issue = binding_issue(selected, state["slot_values"])
+            if issue:
+                return {"required_slots": ["product_id"], "error": f"{issue}，请重新选择商品。尚未报价。"}
         if selected is None:
-            reason = "未找到指定商品" if product_slot else "未找到符合条件的商品"
-            return {"error": f"{reason}；未创建内容任务。"}
+            return {"error": "未找到符合条件的商品，未创建内容任务。"}
         if not selected.get("id"):
             return {"error": "商品服务返回记录缺少 ID；未创建内容任务。"}
         result: dict[str, Any] = {"selected_product": selected, "conclusion_dependencies": _dependencies(state, "selected_product")}
@@ -559,7 +577,7 @@ def build_workflow(
     graph.add_edge("read_product_history", "summarize")
     graph.add_edge("read_product_detail", "summarize")
     graph.add_edge("read_product_daily", "summarize")
-    graph.add_conditional_edges("search_products", lambda state: "summary" if state.get("query_failures") else "select", {
+    graph.add_conditional_edges("search_products", lambda state: "summary" if state.get("query_failures") or state.get("required_slots") else "select", {
         "summary": "summarize", "select": "select_product",
     })
     graph.add_conditional_edges("select_product", after_selection, {
@@ -640,7 +658,7 @@ def _validate_media_revision_quote(quote: Mapping[str, Any], origin: Mapping[str
 
 async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPort,
                           previous: Mapping[str, dict[str, Any]],
-                          *, batches_out: list[list[str]] | None = None) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], list[str], dict[str, str]]:
+                          *, batches_out: list[list[str]] | None = None, bound: Mapping[str, Any] | None = None) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], list[str], dict[str, str]]:
     if not 1 <= len(queries) <= 6:
         raise ValueError("the plan must contain 1 to 6 product queries")
     pending = {query.get("query_id") or f"query-{index+1}": query for index, query in enumerate(queries)}
@@ -694,6 +712,9 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
                     raise RuntimeError("product_creators tool is not available")
                 resp = dict(await fn(pid, limit=limit))
                 return name, {"_kind": "product_creators", "productId": pid, **resp}, key, False
+
+            if bound and query.get("region") == bound["region"]:
+                return name, {"products": [dict(bound)]}, _fingerprint({"query": query, "bound": bound}), False
 
             catalog_meta_keys = {
                 "query_id", "depends_on", "category_from_query", "tool_kind",

@@ -48,7 +48,14 @@ class JavaGatewayClient:
 
     async def get_product_detail(self, product_id: str) -> dict[str, Any]:
         query = ProductLookupQuery(product_id=product_id)
-        return await self._request("GET", f"/api/v1/products/{quote(query.product_id, safe='')}/detail")
+        try:
+            return await self._request("GET", f"/api/v1/products/{quote(query.product_id, safe='')}/detail")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404 and "json" in exc.response.headers.get("content-type", ""):
+                error = exc.response.json()
+                if isinstance(error, dict) and error.get("code") == "PRODUCT_NOT_FOUND":
+                    return {"product": None, "code": error["code"]}
+            raise
 
     async def get_product_daily(self, product_id: str, source: str, *, limit: int = 30, before_date: str | None = None) -> dict[str, Any]:
         query = ProductDailyQuery(product_id=product_id, source=source, limit=limit, before_date=before_date)
