@@ -310,7 +310,11 @@ def build_workflow(
         cache = {"key": key, "product": product}
         try:
             result = dict(await budget.run(lambda: tools.get_product_daily(product_id, source)))
-            if not isinstance(result.get("items"), list):
+            if not isinstance(result.get("items"), list) or any(
+                not isinstance(item, Mapping) or item.get("productId") != product_id
+                or item.get("source") != source or item.get("region") != product.get("region")
+                for item in result["items"]
+            ):
                 raise ReadFailure("TOOL_RESPONSE_INVALID:daily")
         except ReadFailure as failure:
             return {"binding_cache": cache, "query_failures": {"product_daily": str(failure)},
@@ -426,7 +430,7 @@ def build_workflow(
                 return {"required_slots": ["product_currency"], "error": "请明确商品单价上限的币种，尚未报价。"}
             issue = binding_issue(bound, {**slots, "product_max_price": limit})
             categories = {q["category"] for q in queries if q.get("region") == slots["region"] and q.get("category")}
-            if not issue and categories and bound.get("category") not in categories:
+            if not issue and categories and categories != {bound.get("category")}:
                 issue = "商品与指定类目不符"
             if not issue and state.get("market_choice") and not same_choice(state["market_choice"], bound):
                 issue = "商品名称、类目或价格等选品依据已变更，请清空编号并刷新候选"
@@ -1181,6 +1185,7 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
             if tool_kind in {"product_trend", "product_creators"}:
                 pid = query.get("product_id")
                 src_q = query.get("product_id_from_query")
+                expected = bound
                 if src_q is not None:
                     src = completed[src_q]
                     prods = _extract_products(src)
@@ -1189,6 +1194,7 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
                     if len(prods) != 1:
                         raise ValueError("PRODUCT_BINDING_AMBIGUOUS")
                     product = prods[0]
+                    expected = product
                     if bound and product.get("region") == bound["region"] and product.get("id") != bound["id"]:
                         raise ValueError("PRODUCT_BINDING_ID_MISMATCH")
                     if query.get("region") and product.get("region") != query["region"]:
@@ -1213,18 +1219,25 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
                     resp = dict(await budget.run(lambda: tools.get_product_trend(pid, days=limit)))
                 else:
                     resp = dict(await budget.run(lambda: tools.get_product_creators(pid, limit=limit)))
-                product = resp.get("product") or {}
+                product = resp.get("product")
                 if resp.get("code") == "PRODUCT_NOT_FOUND":
                     raise ValueError("PRODUCT_BINDING_SOURCE_EMPTY")
-                if resp.get("productId", product.get("id")) != pid or product and product.get("id") != pid:
+                if not isinstance(product, Mapping) or product.get("id") != pid or resp.get("productId", pid) != pid:
                     raise ValueError("PRODUCT_BINDING_ID_MISMATCH")
-                if query.get("region") and product.get("region") and product["region"] != query["region"]:
+                market = query.get("region") or (expected or {}).get("region")
+                if market and product.get("region") != market:
                     raise ValueError("PRODUCT_BINDING_MARKET_MISMATCH")
-                if not isinstance(resp.get("points" if is_trend else "creators"), list):
+                if expected and any(expected.get(field) is not None and product.get(field) != expected[field]
+                                    for field in ("source", "factVersion", "categoryVersion")):
+                    raise ValueError("PRODUCT_BINDING_VERSION_MISMATCH")
+                items = resp.get("points" if is_trend else "creators")
+                if not isinstance(items, list) or (is_trend and resp.get("days") != limit) or (not is_trend and len(items) > limit):
                     raise ReadFailure("TOOL_RESPONSE_INVALID")
                 return name, {**resp, "_kind": tool_kind, "productId": pid}, key, False
 
             if bound and query.get("region") == bound["region"]:
+                if query.get("category_from_query") and _catalog_arguments(query, completed)["category"] != bound.get("category"):
+                    raise ValueError("CATEGORY_BINDING_CATEGORY_INVALID")
                 key = cache_key(query, bound=bound)
                 return name, {"products": [dict(bound)]}, key, key in previous
 
@@ -1266,7 +1279,7 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
                     "CATEGORY_BINDING_SOURCE_EMPTY", "CATEGORY_BINDING_CATEGORY_MISSING", "CATEGORY_BINDING_CATEGORY_INVALID",
                     "PRODUCT_BINDING_SOURCE_EMPTY", "PRODUCT_BINDING_ID_MISSING",
                     "PRODUCT_BINDING_AMBIGUOUS", "CATEGORY_BINDING_AMBIGUOUS", "CANDIDATE_SNAPSHOT_CHANGED",
-                    "PRODUCT_BINDING_MARKET_MISMATCH", "PRODUCT_BINDING_ID_MISMATCH",
+                    "PRODUCT_BINDING_MARKET_MISMATCH", "PRODUCT_BINDING_ID_MISMATCH", "PRODUCT_BINDING_VERSION_MISMATCH",
                 } else "TOOL_RESPONSE_INVALID:" + type(outcome).__name__
                 del pending[name]
                 continue
