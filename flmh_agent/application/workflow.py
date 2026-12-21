@@ -17,7 +17,7 @@ from flmh_agent.config import Settings
 from flmh_agent.domain.content import RULE_VERSION, ContentBusinessError, bind_brief, build_content_request, fact_reference, traceable
 from flmh_agent.domain.media_production import MediaOptions, MediaProductionRequest, media_status, summarize_media
 from flmh_agent.domain.models import AgentPlan, AgentState, ContentBrief, ProductQuery
-from flmh_agent.domain.planning import CREATOR_COUNT_TERMS, find_product_currency, request_amounts
+from flmh_agent.domain.planning import CREATOR_COUNT_TERMS, find_product_currency
 from flmh_agent.domain.product_trend import compare_product_snapshots
 from flmh_agent.domain.selection import binding_issue
 from flmh_agent.domain.slots import (
@@ -43,7 +43,7 @@ def build_workflow(
         state = upgrade_slot_checkpoint(state)
         previous_plan = state.get("plan", {})
         previous_queries = previous_plan.get("queries", [])
-        previous_price, previous_local_prices = _query_price_limits(previous_queries)
+        _, previous_local_prices = _query_price_limits(previous_queries)
         updates = state.get("slot_updates", {})
         prior_overrides = state.get("slot_overrides", {})
         overrides = {**prior_overrides, **updates}
@@ -67,17 +67,6 @@ def build_workflow(
         else:
             plan = await planner.plan(state["user_request"], overrides)
         explicit = {key: normalized[key] for key in overrides}
-        if (plan.queries and not plan.create_content and not explicit.get("product_id")
-                and "budget_max" in explicit and "product_max_price" not in explicit
-                and not request_amounts(state["user_request"], create_content=False)):
-            # Legacy purchase forms supplied a single budget for the selected product and region.
-            product_form = {"product", "region", "budget_max"} <= updates.keys()
-            prior_slots = state.get("slot_values", {})
-            replaced_product = any(normalized[key] != prior_slots.get(key) for key in ("product", "region"))
-            if (product_form and replaced_product) or (not previous_plan and all(q.max_price is None for q in plan.queries)):
-                explicit["product_max_price"] = explicit["budget_max"]
-            elif previous_queries and not request_changed and not previous_plan["create_content"] and not previous_local_prices:
-                explicit["product_max_price"] = previous_price
         plan = _bind_plan_slots(plan, explicit, currency=state.get("budget_currency_override"))
         bound_queries = [query.model_dump() for query in plan.queries]
         _validate_plan_content(plan)
@@ -250,7 +239,10 @@ def build_workflow(
             detail = await tools.get_product_detail(product_id)
             bound = detail.get("product")
             limits = [q["max_price"] for q in queries if q.get("region") == slots["region"] and q.get("max_price") is not None]
-            issue = binding_issue(bound, {**slots, "product_max_price": min(limits) if limits else slots["product_max_price"]})
+            limit = min(limits) if limits else slots["product_max_price"]
+            if limit is not None and not slots.get("product_currency"):
+                return {"required_slots": ["product_currency"], "error": "请明确商品单价上限的币种，尚未报价。"}
+            issue = binding_issue(bound, {**slots, "product_max_price": limit})
             if issue:
                 return {"selected_product": {}, "product_results": [], "product_results_snapshot": "",
                         "required_slots": ["product_id"], "error": f"{issue}，请重新选择商品。尚未报价。"}
