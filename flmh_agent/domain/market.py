@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
 from .content import fact_reference
@@ -11,7 +12,40 @@ from .selection import compare_candidates, identify_variants, screen_candidate
 RULE_VERSION = "market-selection-v1"
 
 
-def candidate_group(query: dict[str, Any], batch: Mapping[str, Any], index: int) -> dict[str, Any]:
+def _check_window(metrics: Mapping[str, Any], cutoff: datetime, days: int) -> None:
+    end = cutoff.astimezone(timezone.utc).date()
+    start = end - timedelta(days=days)
+    if metrics["startDate"] != start.isoformat() or metrics["endExclusive"] != end.isoformat():
+        raise ValueError("candidate metrics use a different observation window")
+    sales, coverage = metrics["sales"], metrics["coverage"]
+    window = sales["window"]
+    count = window["validPoints"]
+    if type(count) is not int or not 0 <= count <= days:
+        raise ValueError("invalid number of daily observations")
+    if count:
+        first, last = date.fromisoformat(window["firstDate"]), date.fromisoformat(window["lastDate"])
+        span = (last - first).days
+        if (not start <= first <= last < end or span != window["spanDays"] or count > span + 1
+                or (count == 1) != (span == 0) or sales["first"]["date"] != window["firstDate"]
+                or sales["latest"]["date"] != window["lastDate"]):
+            raise ValueError("inconsistent candidate sales window")
+    elif (sales.get("first") or sales.get("latest") or window["spanDays"] != 0
+          or window.get("firstDate") or window.get("lastDate")):
+        raise ValueError("missing observations cannot supply sales points")
+    if sales.get("growthRate") is not None and (count < 2 or sales["first"]["sales7d"] <= 0):
+        raise ValueError("growth requires distinct dates and a positive baseline")
+    if coverage.get("rate") is not None:
+        numerator, denominator = coverage["linkedActive"], coverage["comparableActive"]
+        if (type(coverage["rate"]) not in (float, int) or type(numerator) is not int
+                or type(denominator) is not int or denominator <= 0
+                or not 0 <= numerator <= denominator or coverage.get("unavailableReason")
+                or not coverage.get("sourceRef") or not coverage.get("snapshotId")
+                or Decimal(str(coverage["rate"])) != (Decimal(numerator) / denominator).quantize(
+                    Decimal("0.000001"), rounding=ROUND_HALF_UP)):
+            raise ValueError("creator coverage lacks a consistent active population")
+
+
+def candidate_group(query: dict[str, Any], batch: Mapping[str, Any], index: int, days: int) -> dict[str, Any]:
     as_of = batch["asOf"]
     cutoff = datetime.fromisoformat(as_of.replace("Z", "+00:00"))
     group = batch["groups"][index]
@@ -24,6 +58,7 @@ def candidate_group(query: dict[str, Any], batch: Mapping[str, Any], index: int)
         if not product.get("id") or product["id"] in seen:
             raise ValueError("missing or duplicate candidate ID")
         seen.add(product["id"])
+        _check_window(entry["metrics"], cutoff, days)
         item = screen_candidate(entry, query)
         if item["checks"]["provenance"] == "PASS" and datetime.fromisoformat(
                 product["observedAt"].replace("Z", "+00:00")) > cutoff:
@@ -38,10 +73,14 @@ def candidate_group(query: dict[str, Any], batch: Mapping[str, Any], index: int)
 def _sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
     facts = item["facts"]
     ranks = item["percentiles"]
-    # Only compare ranks within the same market and currency. Unknown ranks sort after observed ones.
+    metrics = item["metrics"]
+    window = metrics["sales"]["window"]
+    # Never compare a short observed interval with a longer one via their within-group ranks.
     scores = [ranks.get(name, {}).get("value") for name in ("growth", "sales7d", "coverage")]
     return (not item["eligible"], facts.get("region") or "", facts.get("category") or "", facts.get("currency") or "",
-            facts.get("source") or "", *((value is None, -value if value is not None else 0) for value in scores),
+            facts.get("source") or "", metrics["startDate"], metrics["endExclusive"],
+            window.get("firstDate") is None, window.get("firstDate"), window.get("lastDate"),
+            *((value is None, -value if value is not None else 0) for value in scores),
             item["productId"])
 
 

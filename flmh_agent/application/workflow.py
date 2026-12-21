@@ -1127,7 +1127,7 @@ async def _candidate_batch(tools: ProductContentPort, queries: list[dict[str, An
     if (len(batch["groups"]) != len(queries)
             or any(batch["versions"][key] != selection["versions"][key] for key in ("catalog", "ranking"))):
         raise ValueError("CANDIDATE_SNAPSHOT_CHANGED")
-    return {q["query_id"]: candidate_group(q, batch, index) for index, q in enumerate(queries)}
+    return {q["query_id"]: candidate_group(q, batch, index, selection["days"]) for index, q in enumerate(queries)}
 
 
 async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPort,
