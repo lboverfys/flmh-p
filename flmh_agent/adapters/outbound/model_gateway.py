@@ -9,7 +9,10 @@ import httpx
 from flmh_agent.config import Settings
 from flmh_agent.domain.models import AgentPlan, PlanResponse, ReadDecision
 from flmh_agent.domain.identity import current_identity
-from flmh_agent.domain.planning import find_budget_currency, find_daily_product_id, find_detail_product_id, find_history_product_id
+from flmh_agent.domain.planning import (
+    explicit_product_id, find_budget_currency, find_daily_product_id, find_detail_product_id,
+    find_history_product_id, original_query_terms, request_amounts,
+)
 
 
 class ModelGatewayClient:
@@ -122,7 +125,7 @@ class ModelGatewayPlanner:
 
     async def plan(self, user_request: str, slots: Mapping[str, object]) -> AgentPlan:
         settings = getattr(self.model_gateway, "settings", None)
-        max_queries = getattr(settings, "agent_max_queries_per_plan", 6)
+        max_queries = min(getattr(settings, "agent_max_queries_per_plan", 6), 6)
         complete_kwargs: dict[str, Any] = {}
         if settings is not None:
             complete_kwargs["temperature"] = settings.agent_planner_temperature
@@ -147,7 +150,8 @@ class ModelGatewayPlanner:
                         "分析商品趋势或关联达人时可用 tool_kind='product_trend' 或 'product_creators' 并通过 product_id_from_query 绑定直接上游 query_id。"
                         "target_language 填写 BCP-47 语种标签（如 en-US、id-ID、th-TH、vi-VN、ms-MY、zh-CN）；未指明时为 null。"
                         "product_search 与 product_ranking 必须提供两位大写 region；product_trend 与 product_creators 按 product_id 或 product_id_from_query 查询，region 可省略或填写所属市场代码。"
-                        "显式 slots 优先于原始请求中的旧值；"
+                        "显式 slots 优先于原始请求中的旧值。英国市场用 GB。keyword 保留原文检索词、大小写和规格，不翻译或编造别称。"
+                        "没有检索词的类目绑定不填 keyword。非媒体请求省略 media_options。"
                         "content_type 仅允许 product_script、product_media 或空字符串。"
                         "文案/口播/视频脚本使用 product_script；实际图片到视频生产使用 product_media，"
                         "默认一张图片再生成6秒9:16视频；media_options 只填用户明确提供的 image_prompt、video_prompt、"
@@ -173,8 +177,16 @@ class ModelGatewayPlanner:
         )
         raw = _json_content(response["content"])
         plan = PlanResponse.model_validate(raw)
+        if len(plan.queries) > max_queries:
+            raise ValueError("model exceeded the configured query limit")
+        bound_id = explicit_product_id(user_request, slots)
+        if any(query.product_id is not None and query.product_id != bound_id for query in plan.queries):
+            raise ValueError("a model may not invent a product identifier")
         currency = find_budget_currency(user_request, create_content=plan.create_content)
-        plan = plan.model_copy(update={"budget_currency": currency})
+        amounts = request_amounts(user_request, plan.create_content)
+        budget = slots.get("budget_max", amounts.get("budget_max"))
+        queries = original_query_terms(user_request, slots, plan.queries, plan.create_content)
+        plan = plan.model_copy(update={"budget_currency": currency, "budget_max": budget, "queries": queries})
         if plan.create_content != (plan.content_type in {"product_script", "product_media"}):
             raise ValueError("model plan has inconsistent content_type")
         if plan.product_history_id is not None and plan.product_history_id != find_history_product_id(user_request, slots):

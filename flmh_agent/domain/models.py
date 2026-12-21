@@ -2,10 +2,25 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal, TypedDict
 from datetime import date
+from decimal import Decimal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, with_config
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictBool, ValidationInfo, field_validator, with_config
 
 from flmh_agent.domain.media_production import MediaOptions
+from flmh_agent.domain.regions import canonical_region
+
+
+def validated_amount(value: Any) -> int | float:
+    if type(value) not in (int, float):
+        raise ValueError("amounts must be numeric")
+    amount = Decimal(str(value))
+    if not amount.is_finite() or amount < 0 or amount >= 10**14 or amount.as_tuple().exponent < -4:
+        raise ValueError("amounts must be finite, non-negative and fit 14 integer and 4 fractional digits")
+    return value
+
+
+SlotAmount = Annotated[int | float, BeforeValidator(validated_amount)]
+MarketCode = Annotated[str, BeforeValidator(canonical_region)]
 
 
 class ProductLookupQuery(BaseModel):
@@ -35,10 +50,10 @@ class ProductDailyQuery(ProductLookupQuery):
 class CandidateFilter(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-    region: str = Field(pattern=r"^[A-Z]{2}$")
+    region: MarketCode
     term: str | None = Field(default=None, min_length=1, max_length=128)
     category: str | None = Field(default=None, min_length=1, max_length=128)
-    max_price: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    max_price: SlotAmount | None = None
     currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
 
     def model_post_init(self, __context: Any) -> None:
@@ -49,12 +64,12 @@ class CandidateFilter(BaseModel):
 class ProductQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    region: str | None = Field(default=None, pattern=r"^[A-Z]{2}$")
+    region: MarketCode | None = None
     tool_kind: Literal["product_search", "product_ranking", "product_trend", "product_creators"] | None = None
     ranking_limit: int | None = Field(default=None, strict=True, ge=1, le=50)
     keyword: str | None = Field(default=None, min_length=1, max_length=80)
     category: str | None = Field(default=None, min_length=1, max_length=100)
-    max_price: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    max_price: SlotAmount | None = None
     product_id: str | None = Field(default=None, min_length=1, max_length=96)
     product_id_from_query: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
     trend_days: int | None = Field(default=None, strict=True, ge=1, le=90)
@@ -84,20 +99,24 @@ class ProductQuery(BaseModel):
                 raise ValueError("product_id_from_query must reference a direct depends_on query")
             if self.product_id is not None:
                 raise ValueError("product_id_from_query cannot be combined with a static product_id")
-        if self.tool_kind == "product_trend" and self.ranking_limit is not None:
-            raise ValueError("product_trend cannot be combined with ranking_limit")
-        if self.tool_kind == "product_creators" and self.ranking_limit is not None:
-            raise ValueError("product_creators cannot be combined with ranking_limit")
+        if len(set(self.depends_on)) != len(self.depends_on):
+            raise ValueError("query dependencies may not be repeated")
+        if self.product_id is not None:
+            ProductLookupQuery(product_id=self.product_id)
+        if self.tool_kind in {"product_search", "product_ranking"}:
+            if self.product_id is not None or self.product_id_from_query is not None:
+                raise ValueError("a catalog query cannot bind a product identifier")
+        elif any(value is not None for value in (self.keyword, self.max_price, self.category, self.category_from_query)):
+            raise ValueError("trend and creator queries only accept an identifier binding")
+        if self.tool_kind != "product_trend" and self.trend_days is not None:
+            raise ValueError("trend_days requires product_trend")
+        if self.tool_kind != "product_creators" and self.creator_limit is not None:
+            raise ValueError("creator_limit requires product_creators")
+        if any(value is not None and not value.strip() for value in (self.keyword, self.category)):
+            raise ValueError("blank catalog filters must be omitted")
 
-    @field_validator("max_price", mode="before")
-    @classmethod
-    def validate_price(cls, value: Any) -> Any:
-        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
-            raise ValueError("max_price must be a numeric amount")
-        return value
 
-
-class AgentPlan(BaseModel):
+class PlanResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     summary: str = Field(min_length=1, max_length=500)
@@ -105,7 +124,7 @@ class AgentPlan(BaseModel):
     create_content: StrictBool
     content_type: Literal["", "product_script", "product_media"]
     target_language: str | None = Field(default=None, pattern=r"^[a-z]{2}(?:-[A-Z]{2})?$")
-    budget_max: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    budget_max: SlotAmount | None = None
     budget_currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
     media_options: MediaOptions = Field(default_factory=MediaOptions)
     analysis_question: str | None = Field(default=None, max_length=4000)
@@ -113,14 +132,17 @@ class AgentPlan(BaseModel):
     product_history_id: str | None = Field(default=None, min_length=1, max_length=96)
     product_detail_id: str | None = Field(default=None, min_length=1, max_length=96)
     product_daily_id: str | None = Field(default=None, min_length=1, max_length=96)
-    source: Literal["RULES", "MODEL_GATEWAY"]
 
-    @field_validator("budget_max", mode="before")
+    @field_validator("media_options", mode="before")
     @classmethod
-    def validate_budget(cls, value: Any) -> Any:
-        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
-            raise ValueError("budget_max must be a numeric amount")
+    def optional_media(cls, value: Any, info: ValidationInfo) -> Any:
+        if value is None and info.data.get("content_type") in {"", "product_script"}:
+            return {}
         return value
+
+
+class AgentPlan(PlanResponse):
+    source: Literal["RULES", "MODEL_GATEWAY"]
 
     def model_post_init(self, __context: Any) -> None:
         if self.media_options.model_dump(exclude_none=True) and self.content_type != "product_media":
@@ -151,6 +173,13 @@ class AgentPlan(BaseModel):
         remaining = {identifier: set(query.depends_on) for identifier, query in zip(identifiers, self.queries)}
         if any(dependencies - set(identifiers) for dependencies in remaining.values()):
             raise ValueError("query dependencies must reference an existing query")
+        by_id = dict(zip(identifiers, self.queries))
+        for query in self.queries:
+            source = query.category_from_query or query.product_id_from_query
+            if source and by_id[source].tool_kind not in {"product_search", "product_ranking"}:
+                raise ValueError("a binding must reference a product-producing query")
+            if (query.product_id_from_query and query.region and query.region != by_id[source].region):
+                raise ValueError("the identifier source must be in the same market")
         completed: set[str] = set()
         while remaining:
             ready = [identifier for identifier, dependencies in remaining.items() if dependencies <= completed]
@@ -177,9 +206,6 @@ class ContentBrief(BaseModel):
     evidence_version: str | None = None
     evidence: list[dict[str, str]] = Field(default_factory=list)
     draft_digest: str | None = None
-
-
-SlotAmount = Annotated[int, Field(strict=True, ge=0)] | Annotated[float, Field(strict=True, ge=0, allow_inf_nan=False)]
 
 
 @with_config(ConfigDict(extra="forbid"))
@@ -327,28 +353,3 @@ class ReadDecision(BaseModel):
     def model_post_init(self, __context: Any) -> None:
         if (self.action == "read") != (self.query_id is not None) or not self.reason.strip():
             raise ValueError("only a read action can select a query")
-
-
-class PlanResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    summary: str = Field(min_length=1, max_length=500)
-    queries: list[ProductQuery] = Field(max_length=6)
-    create_content: StrictBool
-    content_type: Literal["", "product_script", "product_media"]
-    target_language: str | None = Field(default=None, pattern=r"^[a-z]{2}(?:-[A-Z]{2})?$")
-    budget_max: float | None = Field(default=None, ge=0, allow_inf_nan=False)
-    budget_currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
-    media_options: MediaOptions = Field(default_factory=MediaOptions)
-    analysis_question: str | None = Field(default=None, max_length=4000)
-    knowledge_query: str | None = Field(default=None, min_length=1, max_length=4000)
-    product_history_id: str | None = Field(default=None, min_length=1, max_length=96)
-    product_detail_id: str | None = Field(default=None, min_length=1, max_length=96)
-    product_daily_id: str | None = Field(default=None, min_length=1, max_length=96)
-
-    @field_validator("budget_max", mode="before")
-    @classmethod
-    def validate_budget(cls, value: Any) -> Any:
-        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
-            raise ValueError("budget_max must be a numeric amount")
-        return value

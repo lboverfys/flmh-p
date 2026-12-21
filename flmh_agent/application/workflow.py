@@ -18,7 +18,8 @@ from flmh_agent.domain.content import RULE_VERSION, ContentBusinessError, bind_b
 from flmh_agent.domain.media_production import MediaOptions, MediaProductionRequest, media_status, summarize_media
 from flmh_agent.domain.models import AgentPlan, AgentState, ContentBrief, ProductQuery, ReadDecision
 from flmh_agent.domain.routing import execution_route, next_read
-from flmh_agent.domain.planning import CREATOR_COUNT_TERMS, explicit_product_id, find_product_currency, regional_currencies, _find_regions
+from flmh_agent.domain.planning import CREATOR_COUNT_TERMS, explicit_product_id, find_product_currency, regional_currencies
+from flmh_agent.domain.regions import request_regions
 from flmh_agent.domain.product_trend import compare_product_snapshots
 from flmh_agent.domain.selection import binding_issue, search_term
 from flmh_agent.domain.market import candidate_group, market_decision, same_choice
@@ -75,7 +76,7 @@ def build_workflow(
             supplied_id = explicit_product_id(state["user_request"], overrides)
             if supplied_id:
                 overrides["product_id"] = supplied_id
-                regions = _find_regions(state["user_request"])
+                regions = request_regions(state["user_request"])
                 if len(regions) == 1:
                     overrides.setdefault("region", regions[0])
                 normalized = normalize_slots(overrides)

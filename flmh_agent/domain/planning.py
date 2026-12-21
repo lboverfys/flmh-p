@@ -4,16 +4,12 @@ import re
 from collections.abc import Mapping
 from typing import Protocol
 
-from .models import AgentPlan, ProductQuery
+from .models import AgentPlan, ProductQuery, validated_amount
 from .media_production import explicit_media_options, without_media_fields
 from .slots import normalize_slots
+from .regions import REGION_ALIASES, REGION_NAME as _REGION_NAME, canonical_region, request_regions
 
 
-REGION_ALIASES = {
-    "印尼": "ID", "印度尼西亚": "ID", "美国": "US", "越南": "VN",
-    "泰国": "TH", "英国": "GB", "马来西亚": "MY", "菲律宾": "PH",
-}
-_REGION_NAME = "(?:" + "|".join(REGION_ALIASES) + ")"
 _REGION_GROUP = re.compile(_REGION_NAME + r"(?:\s*(?:和|与|及|以及|、)\s*" + _REGION_NAME + ")*")
 CONTENT_TERMS = ("文案", "口播", "脚本", "内容", "视频", "图片")
 BI_TERMS = ("销量", "销售额", "gmv", "增长", "排名", "top", "趋势", "机会分", "风险分", "排行榜", "类目统计", "数据分析")
@@ -55,7 +51,7 @@ class RuleBasedPlanner:
     """Deterministic local fallback. It never labels rules output as model output."""
 
     def __init__(self, *, default_region: str = "ID", max_queries: int = 6) -> None:
-        self.default_region = default_region.strip().upper() or "ID"
+        self.default_region = canonical_region(default_region or "ID")
         self.max_queries = max(1, min(int(max_queries), 6))
 
     async def plan(self, user_request: str, slots: Mapping[str, object]) -> AgentPlan:
@@ -65,7 +61,7 @@ class RuleBasedPlanner:
         normalized = normalize_slots(dict(slots))
         ranking = re.fullmatch(r"(?:请|请帮我)?(?:查询|查看|查|看)?\s*(" + "|".join(REGION_ALIASES) + r"|[A-Z]{2})\s*(?:地区)?商品榜单(?:前\s*(\d{1,3})\s*(?:名|个|件)?)?[。？?]?", text)
         if ranking:
-            region = normalized["region"] if "region" in slots else REGION_ALIASES.get(ranking[1], ranking[1])
+            region = normalized["region"] if "region" in slots else canonical_region(ranking[1])
             return AgentPlan(summary="按地区读取已发布榜单索引。", queries=[ProductQuery(region=region, ranking_limit=int(ranking[2] or 20))],
                              create_content=False, content_type="", source="RULES")
         folded = text.casefold()
@@ -80,12 +76,12 @@ class RuleBasedPlanner:
         if daily_id is not None and not wants_content:
             return AgentPlan(summary="本地规则规划；读取指定商品的来源日统计与评分，不临时编造或写入统计。",
                              queries=[], create_content=False, content_type="", product_daily_id=daily_id, source="RULES")
-        request_regions = _find_regions(filters)
+        markets = request_regions(filters)
         explicit_kb = "知识库" in text or "检索资料" in text
         wants_trend_dag = any(term in text for term in TREND_QUERY_TERMS)
         wants_creators_dag = (any(term in text for term in CREATOR_QUERY_TERMS)
                               and not any(term in text for term in (*CREATOR_COUNT_TERMS, "达人覆盖")))
-        compound_rag_and_search = has_rag_intent and not explicit_kb and (wants_trend_dag or wants_creators_dag or (bool(request_regions) and any(k in text for k in ("查", "找", "选品"))))
+        compound_rag_and_search = has_rag_intent and not explicit_kb and (wants_trend_dag or wants_creators_dag or (bool(markets) and any(k in text for k in ("查", "找", "选品"))))
         if knowledge_query and not wants_content and not compound_rag_and_search:
             return AgentPlan(summary="本地规则规划；检索已配置知识库并保留来源。", queries=[], create_content=False,
                              content_type="", knowledge_query=knowledge_query, source="RULES")
@@ -102,7 +98,7 @@ class RuleBasedPlanner:
             any(term in folded for term in pure_bi_agg_terms)
             or not (wants_content or wants_trend_dag or wants_creators_dag)
         )
-        if (is_bi_intent and not normalized["product_id"] and len(request_regions) < 2
+        if (is_bi_intent and not normalized["product_id"] and len(markets) < 2
                 and not any(term in text for term in ("选品", "推荐", "对比", "比较"))):
             return AgentPlan(
                 summary="本地规则规划；将问题交给受控 BI SQL 服务。",
@@ -114,14 +110,14 @@ class RuleBasedPlanner:
                 source="RULES",
             )
         fallback_region = normalized["region"] if "region" in slots else self.default_region
-        regions = request_regions if len(request_regions) > 1 else [fallback_region] if "region" in slots else request_regions or [fallback_region]
+        regions = markets if len(markets) > 1 else [fallback_region] if "region" in slots else markets or [fallback_region]
         if len(regions) > self.max_queries:
             raise ValueError(f"at most {self.max_queries} independent region queries are allowed")
         amounts = request_amounts(filters, wants_content)
         budget = slots.get("budget_max", amounts.get("budget_max"))
         price = amounts.get("product_max_price")
         keyword = normalized["product"] if "product" in slots or normalized["product_id"] else _find_keyword(filters)
-        regional = _regional_filters(filters, request_regions, wants_content)
+        regional = _regional_filters(filters, markets, wants_content)
         regional_keywords = "product" not in slots and any(word is not None for word, _ in regional.values())
         regional_limits = any(limit is not None for _, limit in regional.values())
         attach_dag_children = bool((wants_trend_dag or wants_creators_dag) and len(regions) == 1)
@@ -204,14 +200,11 @@ def explicit_product_id(text: str, slots: Mapping[str, object]) -> str | None:
     return None
 
 
-def _find_regions(text: str) -> list[str]:
-    matches = [(text.find(name), code) for name, code in REGION_ALIASES.items() if name in text]
-    matches.sort()
-    return list(dict.fromkeys(code for _, code in matches))
-
-
 def _money_matches(text: str, create_content: bool) -> tuple[re.Match | None, re.Match | None]:
     text = without_media_fields(text)
+    if re.search(r"(?:预算|价格|单价|售价|限价)(?:上限)?" + _CHANGE + _LIMIT
+                 + r"?\s*(?:人民币|美元|美金|[A-Z]{3}|¥|￥)?\s*(?:[-－]\s*\d|NaN|Infinity|\d+(?:\.\d+)?[eE][+-]?\d)", text, re.I):
+        raise ValueError("金额必须是非负十进制数")
     price = _PRICE.search(text)
     remaining = _PRICE.sub(" ", text)
     budget = None
@@ -227,15 +220,15 @@ def _money_matches(text: str, create_content: bool) -> tuple[re.Match | None, re
 
 def request_amounts(text: str, create_content: bool) -> dict[str, float]:
     price, budget = _money_matches(text, create_content)
-    amounts = {"product_max_price": float(price[2])} if price else {}
+    amounts = {"product_max_price": validated_amount(float(price[2]))} if price else {}
     if budget:
-        amounts["budget_max"] = float(budget[2])
+        amounts["budget_max"] = validated_amount(float(budget[2]))
     return amounts
 
 
 def regional_currencies(text: str, create_content: bool) -> dict[str, str | None]:
     currencies: dict[str, str | None] = {}
-    _regional_filters(text, _find_regions(text), create_content, currencies)
+    _regional_filters(text, request_regions(text), create_content, currencies)
     return currencies
 
 
@@ -251,7 +244,7 @@ def _regional_filters(text: str, regions: list[str], create_content: bool,
         boundaries = [match.start() for match in _REGION_GROUP.finditer(clause)][1:]
         for start, end in zip([0, *boundaries], [*boundaries, len(clause)]):
             part = clause[start:end]
-            local = _find_regions(part)
+            local = request_regions(part)
             if local:
                 active = local
             keyword = _find_keyword(part) if local else None
@@ -316,7 +309,7 @@ def explicit_revision_slots(text: str) -> dict[str, object]:
     region = re.search(start + r"(?:地区|市场|国家)\s*(?:改为|改成|修改为|修改成|换成|调整为|调整成|[:：=])\s*([^，,；;。\n]+)", text)
     if region:
         raw = region.group(1).strip()
-        updates["region"] = REGION_ALIASES.get(raw, raw)
+        updates["region"] = canonical_region(raw)
     lang_match = re.search(start + r"(?:目标)?(?:语种|语言)\s*(?:改为|改成|修改为|修改成|换成|调整为|调整成|[:：=])\s*([^，,；;。\n]+)", text)
     if lang_match:
         lang = find_target_language(lang_match.group(1).strip())
@@ -350,17 +343,59 @@ def _currency(match: re.Match | None) -> str | None:
     return None
 
 
+def original_query_terms(text: str, slots: Mapping[str, object], queries: list[ProductQuery],
+                         create_content: bool) -> list[ProductQuery]:
+    """Keep user spellings. Only the catalog may broaden retrieval with reviewed aliases."""
+    request = without_media_fields(text)
+    regions = request_regions(request)
+    regional = _regional_filters(request, regions, create_content)
+    explicit = normalize_slots(dict(slots))
+    price = request_amounts(request, create_content).get("product_max_price")
+    local_prices = any(limit is not None for _, limit in regional.values())
+    quoted = re.findall(r'[“「"‘]([^”」"’]{1,80})[”」"’]', request)
+    result = []
+    for query in queries:
+        if query.tool_kind != "product_search":
+            result.append(query)
+            continue
+        term = query.keyword
+        if "product" in slots:
+            term = explicit["product"]
+        elif len(quoted) == 1 and not query.category_from_query and not query.category:
+            term = quoted[0].strip()
+        elif term:
+            original = re.search(re.escape(term.strip()), request, re.IGNORECASE)
+            if original:
+                term = original[0]
+            else:
+                term = regional.get(query.region, (None, None))[0] or _find_keyword(request)
+                if not term or term not in request:
+                    raise ValueError("catalog keyword must be grounded in the original request")
+        limit = regional.get(query.region, (None, None))[1] if local_prices else price
+        if "product_max_price" in slots:
+            limit = explicit["product_max_price"]
+        elif limit is None and not local_prices:
+            limit = query.max_price
+        result.append(ProductQuery.model_validate({**query.model_dump(), "keyword": term, "max_price": limit}))
+    return result
+
+
 def _find_keyword(text: str) -> str | None:
+    quoted = re.findall(r'[“「"‘]([^”」"’]{1,80})[”」"’]', text)
+    if len(quoted) == 1 and quoted[0].strip():
+        return quoted[0].strip()
     cleaned = _BARE_LIMIT.sub(" ", _BUDGET.sub(" ", _PRICE.sub(" ", text)))
+    cleaned = re.sub(_REGION_NAME, " ", _BCP47_TAG.sub(" ", cleaned))
     for phrase in (
-        "请帮我", "请给我", "帮我", "给我", "帮忙", "请问", "请", "在", "查找", "查询", "搜索", "查", "找",
+        "请帮我", "请给我", "分析", "挑选", "市场", "地区", "先查", "先搜", "帮我", "给我", "帮忙", "请问", "请", "在", "查找", "查询", "搜索", "查", "找",
         "生成", "制作", "写一段", "写一份", "写个", "写", "比较", "对比", "选品并", "选品", "商品", "产品",
         "文案", "口播", "脚本", "内容", "视频", "图片", "一份", "一款", "带货达人", "关联达人", "带货", "看看", "最近", "新品", "爆品", "热门", "推荐", "预算", "最多", "不超过", "不高于", "并且", "以及", "并",
         "销量趋势", "近30天趋势", "趋势图", "销售趋势", "走势", "趋势", "达人覆盖率", "达人覆盖", "增长率", "增速", "涨幅",
         *(item[0] for item in _LANGUAGE_ALIASES),
-        *REGION_ALIASES.keys(),
     ):
         cleaned = cleaned.replace(phrase, " ")
-    cleaned = re.sub(r"[，,。；;、]", " ", cleaned)
+    cleaned = re.sub(r"[，,。；;、?？]", " ", cleaned)
     keyword = " ".join(cleaned.split()).strip(" ，,。；;的和并为给看")
-    return keyword[:80] or None
+    if len(keyword) > 80:
+        raise ValueError("请用引号标明不超过 80 个字符的检索词")
+    return keyword or None

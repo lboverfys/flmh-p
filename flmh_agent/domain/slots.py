@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import json
-import math
 import re
 from typing import Any
 
-from .models import ProductLookupQuery
+from .models import ProductLookupQuery, validated_amount
+from .regions import canonical_region
 
 
 PRODUCT_SLOTS = ("product", "product_id", "region", "product_max_price", "product_currency")
@@ -76,10 +76,7 @@ def normalize_slots(values: dict[str, Any] | None = None) -> dict[str, Any]:
         elif name == "region":
             if value is not None and not isinstance(value, str):
                 raise ValueError("region slot must be a string")
-            region = value.strip().upper() if value else "ID"
-            if len(region) != 2 or not region.isalpha() or not region.isascii():
-                raise ValueError("region slot must be a two-letter ISO code")
-            normalized[name] = region
+            normalized[name] = canonical_region(value) if value else "ID"
         elif name == "target_language":
             if value is not None and not isinstance(value, str):
                 raise ValueError("target_language slot must be a string")
@@ -100,15 +97,14 @@ def normalize_slots(values: dict[str, Any] | None = None) -> dict[str, Any]:
 def default_language_for_region(region: str | None, mapping_json: str | None = None, default_language: str = "en-US") -> str:
     table = dict(DEFAULT_REGION_LANGUAGE_MAP)
     if mapping_json and mapping_json.strip():
-        try:
-            parsed = json.loads(mapping_json)
-            if isinstance(parsed, dict):
-                for key, val in parsed.items():
-                    if isinstance(key, str) and isinstance(val, str) and val.strip():
-                        table[key.strip().upper()] = val.strip()
-        except ValueError:
-            pass
-    code = (region or "").strip().upper()
+        parsed = json.loads(mapping_json)
+        if not isinstance(parsed, dict):
+            raise ValueError("region language map must be an object")
+        for key, val in parsed.items():
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError("region language map needs non-blank language tags")
+            table[canonical_region(key)] = val.strip()
+    code = canonical_region(region) if region else ""
     return table.get(code) or default_language or "en-US"
 
 
@@ -130,12 +126,7 @@ def update_slots(current: dict[str, Any] | None, updates: dict[str, Any] | None)
 def _number_or_none(name: str, value: Any) -> float | None:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be a finite non-negative number")
     try:
-        valid = math.isfinite(value) and value >= 0
-    except OverflowError:
-        valid = False
-    if not valid:
-        raise ValueError(f"{name} must be a finite non-negative number")
-    return float(value)
+        return float(validated_amount(value))
+    except ValueError as failure:
+        raise ValueError(f"{name} must be a valid non-negative amount") from failure

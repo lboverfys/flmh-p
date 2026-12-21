@@ -7,8 +7,9 @@ from typing import Any, Protocol
 from .models import AgentPlan, ProductQuery, ReadDecision
 from .planning import (
     CONTENT_TERMS, CREATOR_COUNT_TERMS, CREATOR_QUERY_TERMS, DAILY_TERMS, HISTORY_TERMS,
-    RAG_INTENT_TERMS, TREND_QUERY_TERMS, Planner, RuleBasedPlanner, explicit_product_id, _find_regions,
+    RAG_INTENT_TERMS, TREND_QUERY_TERMS, Planner, RuleBasedPlanner, explicit_product_id,
 )
+from .regions import request_regions
 
 _CONDITIONAL = re.compile(r"如果|若(?:有|无|没|是|销量|价格|趋势|查询|上涨|下降)|否则|视结果|根据.{0,18}(?:结果|走势|情况).{0,8}(?:决定|选择|再查)|\b(?:if|otherwise)\b", re.I)
 _EMPTY_ALTERNATIVE = re.compile(
@@ -46,7 +47,7 @@ class AdaptivePlanner:
                 return AgentPlan(summary="直接读取明确编号的商品事实。", queries=[], product_detail_id=identifier,
                                  create_content=False, content_type="", source="RULES")
             if (not slots.get("product_id") and slots.get("product_max_price") is None
-                    and not _find_regions(text) and not slots.get("region")):
+                    and not request_regions(text) and not slots.get("region")):
                 reads = []
                 if trend:
                     reads.append(ProductQuery(tool_kind="product_trend", product_id=identifier, trend_days=30))
@@ -61,7 +62,7 @@ class AdaptivePlanner:
                 if len(first.queries) == 1 and first.queries[0].tool_kind == "product_search":
                     primary = first.queries[0]
                     other = dict(slots)
-                    if not _find_regions(parts[1]):
+                    if not request_regions(parts[1]):
                         other.setdefault("region", primary.region)
                     if primary.max_price is not None:
                         other.setdefault("product_max_price", primary.max_price)
@@ -83,7 +84,7 @@ class AdaptivePlanner:
                 return await self.rules.plan(initial + suffix, slots)
         if not self.model or (identifier and not conditional):
             return await self.rules.plan(text, slots)
-        simple = not conditional and not content and len(_find_regions(text)) <= 1 and (
+        simple = not conditional and not content and len(request_regions(text)) <= 1 and (
             "商品榜单" in text or _SIMPLE_SEARCH.fullmatch(text)
             or any(term in text.casefold() for term in RAG_INTENT_TERMS))
         if simple:

@@ -68,7 +68,9 @@ class McpProductContentAdapter:
         return await self._call("product_candidates", {"filters": filters, "days": days})
 
     async def search_products(self, query: dict[str, Any]) -> dict[str, Any]:
-        kind = ProductQuery.model_validate(query).tool_kind
+        validated = ProductQuery.model_validate(query)
+        kind = validated.tool_kind
+        query = validated.model_dump(exclude_none=True)
         if kind == "product_ranking":
             return await self._call("product_ranking", {"region": query["region"], "limit": query["ranking_limit"]})
         if kind != "product_search":

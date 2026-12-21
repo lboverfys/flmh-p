@@ -12,7 +12,7 @@ from flmh_agent.config import Settings
 from flmh_agent.adapters.inbound.identity import IdentityMiddleware
 from flmh_agent.adapters.outbound.identity import JavaIdentityVerifier
 from flmh_agent.domain.content import ContentBusinessError
-from flmh_agent.domain.models import CandidateFilter
+from flmh_agent.domain.models import CandidateFilter, MarketCode, SlotAmount
 from flmh_agent.domain.identity import AuthenticationError, bind_identity, current_identity
 from flmh_agent.ports.identity import IdentityVerifierPort
 
@@ -80,11 +80,11 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
 
     @server.tool(name="product_search")
     async def product_search(
-        region: str,
-        keyword: str | None = None,
-        category: str | None = None,
-        max_price: float | None = None,
-        limit: int = 20,
+        region: MarketCode,
+        keyword: Annotated[str | None, Field(min_length=1, max_length=80)] = None,
+        category: Annotated[str | None, Field(min_length=1, max_length=100)] = None,
+        max_price: SlotAmount | None = None,
+        limit: Annotated[int, Field(strict=True, ge=1, le=50)] = 20,
     ) -> dict[str, Any]:
         """Search product data from the Java product service."""
         return await gateway.search_products({
@@ -96,7 +96,7 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         })
 
     @server.tool(name="product_ranking")
-    async def product_ranking(region: Annotated[str, Field(pattern=r"^[A-Z]{2}$")], limit: Annotated[int, Field(strict=True, ge=1, le=50)] = 20) -> dict[str, Any]:
+    async def product_ranking(region: MarketCode, limit: Annotated[int, Field(strict=True, ge=1, le=50)] = 20) -> dict[str, Any]:
         """Read the published regional ranking, preserving the index adapter, metric versions and source references."""
         return await gateway.product_ranking(region, limit)
 
@@ -114,7 +114,7 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         product_id: str,
         content_type: str,
         brief: str,
-        budget_max: float | None = None,
+        budget_max: SlotAmount | None = None,
         target_language: str | None = None,
         scope: dict[str, Any] | None = None,
         reference: dict[str, Any] | None = None,
@@ -224,7 +224,7 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         video_prompt: Annotated[str, Field(min_length=1, max_length=2000)],
         aspect_ratio: Annotated[str, Field(pattern=r"^(1:1|3:4|4:3|9:16|16:9)$")],
         duration_seconds: Annotated[int, Field(strict=True, ge=2, le=15)],
-        budget_max: Annotated[float, Field(ge=0, allow_inf_nan=False)],
+        budget_max: SlotAmount,
         scope: dict[str, Any] | None = None,
         reference: dict[str, Any] | None = None,
         budget_currency: Annotated[str | None, Field(pattern=r"^[A-Z]{3}$")] = None,
@@ -322,7 +322,7 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
 
     @server.tool(name="creator_search")
     async def creator_search(
-        region: Annotated[str, Field(pattern=r"^[A-Z]{2}$")] = "US",
+        region: MarketCode = "US",
         keyword: str | None = None,
         category: str | None = None,
         limit: Annotated[int, Field(strict=True, ge=1, le=50)] = 20,
