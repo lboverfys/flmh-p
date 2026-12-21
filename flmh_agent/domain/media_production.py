@@ -86,7 +86,9 @@ def summarize_media(result: Mapping[str, Any]) -> str:
     if status == "MOCKED":
         return prefix + "图片和视频流程已按本地 Mock 完成，未生成文件或 URL，未产生供应商费用。"
     if status == "SUBMISSION_UNKNOWN":
-        return prefix + "供应商提交结果未知；只能先核实，未重新提交或自动重试。"
+        reasons = [node["verification"]["reason"] for node in result.get("nodes", [])
+                   if node.get("status") == "SUBMISSION_UNKNOWN" and (node.get("verification") or {}).get("reason")]
+        return prefix + ("。".join(reasons) if reasons else "供应商提交结果未知，只能先核实") + "。未重新提交或自动重试。"
     if status == "SUCCEEDED":
         return prefix + "媒体服务报告生产完成；产物地址和来源见 mediaStatus，Agent 未另行下载或核验文件。"
     if status in {"FAILED", "CANCELLED"}:
