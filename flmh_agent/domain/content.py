@@ -9,7 +9,7 @@ from flmh_agent.domain.models import ContentBrief
 
 
 RULE_VERSION = "marketing-claims-v2"
-EVIDENCE_FIELDS = ("id", "documentId", "version", "sourceRef", "text", "kind")
+EVIDENCE_LIMITS = {"id": 256, "documentId": 256, "version": 128, "sourceRef": 2048, "text": 16384, "kind": 32}
 
 
 def approved_draft_digest(task: Mapping[str, Any]) -> str | None:
@@ -56,18 +56,24 @@ def bind_brief(brief: ContentBrief, facts: dict[str, Any], knowledge: Mapping[st
     source = knowledge.get("source") or "BUILTIN_ONLY"
     corpus = knowledge.get("corpusVersion") or None
     chunks = knowledge.get("chunks", [])
+    kinds = {"CONFIGURED_HYBRID_RETRIEVAL": "PUBLISHED_PARENT", "LOCAL_CORPUS_FALLBACK": "LOCAL_CONTEXT",
+             "BUILTIN_ONLY": None}
+    if (not isinstance(source, str) or source not in kinds or not isinstance(chunks, list)
+            or corpus is not None and (not isinstance(corpus, str) or not corpus.strip()
+                                       or len(corpus.encode("utf-16-le")) > 512)):
+        raise ValueError("invalid rule retrieval source or corpus version")
     evidence = []
+    ids: set[str] = set()
     for chunk in chunks[:20]:
-        if (not all(isinstance(chunk.get(field), str) and chunk[field].strip() for field in EVIDENCE_FIELDS)
-                or len(chunk["text"].encode("utf-16-le")) > 32768):
-            raise ValueError("rule evidence is incomplete or exceeds the parent limit")
-        if source == "CONFIGURED_HYBRID_RETRIEVAL":
-            if not corpus or chunk["kind"] != "PUBLISHED_PARENT":
-                raise ValueError("published rule parent is missing a stable corpus version")
-        elif source != "LOCAL_CORPUS_FALLBACK" or chunk["kind"] != "LOCAL_CONTEXT":
-            raise ValueError("unknown rule publication source")
-        evidence.append({field: chunk[field] for field in EVIDENCE_FIELDS})
-    version = _evidence_digest([RULE_VERSION, source, corpus, *(item[key] for item in evidence for key in EVIDENCE_FIELDS)])
+        if (not isinstance(chunk, Mapping) or not corpus or chunk.get("kind") != kinds[source]
+                or not all(isinstance(chunk.get(key), str) and chunk[key].strip()
+                           and len(chunk[key].encode("utf-16-le")) <= 2 * limit
+                           for key, limit in EVIDENCE_LIMITS.items())
+                or chunk["id"] in ids):
+            raise ValueError("rule evidence is incomplete, duplicated or exceeds the parent limit")
+        ids.add(chunk["id"])
+        evidence.append({field: chunk[field] for field in EVIDENCE_LIMITS})
+    version = _evidence_digest([RULE_VERSION, source, corpus, *(item[key] for item in evidence for key in EVIDENCE_LIMITS)])
     return brief.model_copy(update={
         "facts": facts, "rule_version": RULE_VERSION, "evidence": evidence, "retrieval_source": source,
         "corpus_version": corpus, "evidence_version": version,

@@ -593,7 +593,10 @@ def build_workflow(
         if len(brief.body.encode("utf-16-le")) > 4096 * 2 and brief.content_type != "product_media":
             return {"error": "简报超过 4096 字符，请缩短需求后重新报价。", "required_slots": ["user_request"],
                     "content_brief": {}, "content_input_snapshot": ""}
-        brief = bind_brief(brief, state["decision_facts"], knowledge, state.get("source_content_sha256"))
+        try:
+            brief = bind_brief(brief, state["decision_facts"], knowledge, state.get("source_content_sha256"))
+        except ValueError as invalid:
+            raise ReadFailure("TOOL_RESPONSE_INVALID:rule_evidence") from invalid
         return {"content_brief": brief.model_dump(mode="json"), "rule_cache": rule_cache,
                 "content_input_snapshot": snapshot,
                 "conclusion_dependencies": _dependencies(state, "content_brief")}
