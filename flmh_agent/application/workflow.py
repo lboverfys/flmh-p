@@ -300,13 +300,11 @@ def build_workflow(
 
     def prepare_content_request(state: AgentState) -> dict[str, Any]:
         explicit_lang = state.get("slot_values", {}).get("target_language") or state["plan"].get("target_language")
-        effective_lang = explicit_lang
-        if not effective_lang and settings is not None:
-            effective_lang = default_language_for_region(
-                selected_query_region(state),
-                settings.agent_region_language_map_json,
-                settings.agent_default_language,
-            )
+        effective_lang = explicit_lang or default_language_for_region(
+            selected_query_region(state),
+            settings.agent_region_language_map_json if settings else None,
+            settings.agent_default_language if settings else "en-US",
+        )
         snapshot = _fingerprint({"product": state["selected_product"], "request": state["user_request"],
                                  "content_type": state["plan"]["content_type"], "target_language": effective_lang,
                                  "knowledge": state.get("knowledge_result", {})})
@@ -349,7 +347,7 @@ def build_workflow(
             if any(len(specification[name]) > 2000 for name in ("image_prompt", "video_prompt")):
                 return {"error": "媒体提示词（含商品信息与检索资料）超过2000字符；请缩短请求或减少检索资料后修订，尚未创建报价或任务。",
                         "budget_ok": False}
-            specification["target_language"] = state.get("slot_values", {}).get("target_language")
+            specification["target_language"] = state["content_brief"]["target_language"]
             media_request = MediaProductionRequest.model_validate(specification).model_dump(mode="json", exclude_none=True)
             origin = state.get("media_origin_run")
             if origin:

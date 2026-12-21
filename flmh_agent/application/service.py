@@ -19,7 +19,7 @@ from flmh_agent.domain.content import ContentBusinessError
 from flmh_agent.domain.models import AgentInput, AgentState, ConfirmationInput, RevisionInput
 from flmh_agent.domain.media_production import MEDIA_TERMINAL_STATUSES, MediaProductionRequest, explicit_media_options, media_status
 from flmh_agent.domain.planning import explicit_revision_slots, find_budget_currency, language_revision_slots, money_revision_slots
-from flmh_agent.domain.slots import normalize_slots
+from flmh_agent.domain.slots import default_language_for_region, normalize_slots
 from flmh_agent.domain.identity import UserIdentity, bind_identity, current_identity, run_resource_key
 from flmh_agent.domain.sessions import SessionCursor, SessionNotFoundError, SessionRecord, session_title
 from flmh_agent.ports.observability import TraceHandlerFactory
@@ -461,9 +461,13 @@ class AgentApplication:
             slot_updates: dict[str, Any] = {"product_id": product_id, "region": region, "budget_max": budget_num,
                                             "budget_currency": budget_currency}
             slot_updates.update(product_currency=selected.get("currency"), product_max_price=slots.get("product_max_price"))
-            lang = req.get("target_language") or slots.get("target_language") or plan.get("target_language")
-            if lang:
-                slot_updates["target_language"] = lang
+            requested_language = normalize_slots({"target_language": req.get("target_language")})["target_language"]
+            slot_updates["target_language"] = (
+                requested_language or values.get("content_brief", {}).get("target_language")
+                or slots.get("target_language") or plan.get("target_language")
+                or default_language_for_region(region, self.settings.agent_region_language_map_json,
+                                               self.settings.agent_default_language)
+            )
             new_run_id = str(req.get("new_run_id") or uuid4())
             media_user_request = (
                 f"为{region}商品 {product_id} 制作图片和视频，"
