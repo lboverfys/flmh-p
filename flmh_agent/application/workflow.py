@@ -19,7 +19,7 @@ from flmh_agent.domain.content import RULE_VERSION, ContentBusinessError, bind_b
 from flmh_agent.domain.media_production import MediaOptions, MediaProductionRequest, media_status, summarize_media
 from flmh_agent.domain.models import AgentPlan, AgentState, ContentBrief, ProductQuery, ReadDecision
 from flmh_agent.domain.routing import execution_route, next_read
-from flmh_agent.domain.planning import CREATOR_COUNT_TERMS, explicit_product_id, find_product_currency, regional_currencies
+from flmh_agent.domain.planning import CREATOR_COUNT_TERMS, creative_requirements, explicit_product_id, find_product_currency, regional_currencies
 from flmh_agent.domain.regions import request_regions
 from flmh_agent.domain.product_trend import compare_product_snapshots
 from flmh_agent.domain.selection import binding_issue, search_term
@@ -116,7 +116,7 @@ def build_workflow(
         if state.get("slot_overrides", {}).get("product") != overrides.get("product"):
             invalidated.update(("selected_product", "content_brief"))
         if request_changed:
-            invalidated.add("content_brief")
+            invalidated.update(("knowledge_result", "rule_cache", "content_brief"))
         if state.get("quote") or request_changed or media_context:
             invalidated.update(invalidated_conclusions({"budget_max"}))
         previous_request = state.get("last_user_request", state["user_request"])
@@ -164,8 +164,9 @@ def build_workflow(
             "read_incomplete": False,
             "decision_cache": {},
             "reused_queries": [],
-            "knowledge_result": state.get("knowledge_result", {}) if plan.knowledge_query else {},
-            "knowledge_cache_key": state.get("knowledge_cache_key", "") if plan.knowledge_query else "",
+            "knowledge_result": state.get("knowledge_result", {}) if plan.knowledge_query and "knowledge_result" not in invalidated else {},
+            "knowledge_cache_key": state.get("knowledge_cache_key", "") if plan.knowledge_query and "knowledge_result" not in invalidated else "",
+            "content_input_snapshot": "" if "content_brief" in invalidated else state.get("content_input_snapshot", ""),
             "rule_cache": state.get("rule_cache", {}) if plan.content_type == "product_script" and "content_brief" not in invalidated else {},
             "configuration_todos": [],
             "conclusion_dependencies": {name: snapshot for name, snapshot in state.get("conclusion_dependencies", {}).items()
@@ -278,8 +279,11 @@ def build_workflow(
             return {"error": "知识库适配尚未配置；未生成检索结果。", "configuration_todos": [
                 "BGE_M3_URL", "BGE_M3_MODEL", "BGE_M3_DIMENSION", "BGE_RERANKER_URL", "BGE_RERANKER_MODEL", "ELASTICSEARCH_URL", "ELASTICSEARCH_INDEX"
             ]}
-        loaded = await load_evidence(state, state["plan"]["knowledge_query"], state.get("knowledge_cache_key"),
-                                     state.get("knowledge_result"), budget)
+        query = state["plan"]["knowledge_query"]
+        if state["plan"]["create_content"]:
+            lang = content_language(state)
+            query = f"{creative_requirements(query, lang)} 目标语种 {lang}"
+        loaded = await load_evidence(state, query, state.get("knowledge_cache_key"), state.get("knowledge_result"), budget)
         return {"knowledge_result": loaded["result"], "knowledge_cache_key": loaded["key"],
                 "query_outcomes": {"knowledge": "SUCCEEDED" if loaded["result"]["chunks"] else "EMPTY"}}
 
@@ -473,22 +477,26 @@ def build_workflow(
             result.update(required_slots=["budget_max"], error="内容生产需要明确且至少为 0.01 的预算上限；尚未创建报价或任务。")
         return result
 
-    async def prepare_content_request(state: AgentState, budget: ReadBudget) -> dict[str, Any]:
+    def content_language(state: AgentState) -> str:
         explicit_lang = state.get("slot_values", {}).get("target_language") or state["plan"].get("target_language")
-        effective_lang = explicit_lang or default_language_for_region(
+        return explicit_lang or default_language_for_region(
             selected_query_region(state),
             settings.agent_region_language_map_json if settings else None,
             settings.agent_default_language if settings else "en-US",
         )
+
+    async def prepare_content_request(state: AgentState, budget: ReadBudget) -> dict[str, Any]:
+        effective_lang = content_language(state)
+        requirements = creative_requirements(state["user_request"], effective_lang)
         knowledge = state.get("knowledge_result", {})
         rule_cache = state.get("rule_cache", {})
         if knowledge_query and state["plan"]["content_type"] == "product_script" and not state["plan"].get("knowledge_query"):
             facts = state["decision_facts"]
             query = (f"{facts['region']} {facts.get('category') or ''} {effective_lang} 营销合规 价格折扣 "
-                     f"销量 规格 达人覆盖 绝对化承诺 {state['user_request']}")
+                     f"销量 规格 达人覆盖 绝对化承诺 {requirements}")
             rule_cache = await load_evidence(state, query, rule_cache.get("key"), rule_cache.get("result"), budget)
             knowledge = rule_cache["result"]
-        snapshot = _fingerprint({"product": state["decision_facts"], "request": state["user_request"],
+        snapshot = _fingerprint({"product": state["decision_facts"], "request": requirements,
                                  "rule_version": RULE_VERSION, "draft": state.get("source_content_sha256"),
                                  "content_type": state["plan"]["content_type"], "target_language": effective_lang,
                                  "knowledge": knowledge})
@@ -496,7 +504,7 @@ def build_workflow(
         if previous and state.get("content_input_snapshot") == snapshot:
             return {}
         brief = build_content_request(
-            state["selected_product"], state["user_request"], state["plan"]["content_type"], target_language=effective_lang
+            state["selected_product"], requirements, state["plan"]["content_type"], target_language=effective_lang
         )
         if len(brief.body.encode("utf-16-le")) > 4096 * 2 and brief.content_type != "product_media":
             return {"error": "简报超过 4096 字符，请缩短需求后重新报价。", "required_slots": ["user_request"],
@@ -810,7 +818,7 @@ def build_workflow(
         return "prepare_content_request" if state["plan"]["create_content"] else "summary"
 
     def after_generation(state: AgentState) -> str:
-        return "create_quote" if state["content_brief"] else "summary"
+        return "create_quote" if state.get("content_brief") and not state.get("error") else "summary"
 
     def after_quote(state: AgentState) -> str:
         return "request_confirmation" if state.get("budget_ok") else "summary"

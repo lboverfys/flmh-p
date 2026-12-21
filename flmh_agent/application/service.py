@@ -19,8 +19,8 @@ from flmh_agent.domain.content import ContentBusinessError, approved_draft_diges
 from flmh_agent.domain.market import choose_market_product
 from flmh_agent.domain.models import AgentInput, AgentState, ConfirmationInput, MediaHandoff, RevisionInput
 from flmh_agent.domain.media_production import MEDIA_TERMINAL_STATUSES, MediaProductionRequest, explicit_media_options, media_status
-from flmh_agent.domain.planning import explicit_revision_slots, find_budget_currency, language_revision_slots, money_revision_slots
-from flmh_agent.domain.slots import default_language_for_region, normalize_slots
+from flmh_agent.domain.planning import cost_language_revision, explicit_revision_slots, find_budget_currency
+from flmh_agent.domain.slots import default_language_for_region, normalize_slots, slot_patch
 from flmh_agent.domain.identity import UserIdentity, bind_identity, current_identity, run_resource_key
 from flmh_agent.domain.sessions import SessionCursor, SessionNotFoundError, SessionRecord, session_title
 from flmh_agent.ports.observability import TraceHandlerFactory
@@ -269,14 +269,25 @@ class AgentApplication:
                 raise ValueError("media_updates require an existing product_media plan")
             text = revision.user_request or ""
             plan = values.get("plan", {})
-            money = money_revision_slots(text, plan["create_content"]) if text and plan else {}
-            lang = language_revision_slots(text) if text and plan else {}
-            user_request = values["user_request"] if (money or lang) else text or values["user_request"]
-            contextual_media_edit = bool(values.get("plan", {}).get("content_type") == "product_media" and (
-                media or values.get("media_origin_run") or media_updates or revision.slot_updates or money
-                or revision.user_request and re.search(r"改为|改成|修改为|修改成|调整为|调整成|提示词|时长|比例", revision.user_request)
+            parsed = cost_language_revision(text, plan["create_content"]) if text and plan else {}
+            rerun = bool(re.fullmatch(r"(?:请)?(?:重跑|重试)(?:失败的?)?(?:图片|视频|媒体|任务|节点|子图|流程)?[。！!]?", text))
+            contextual_media_edit = bool(plan.get("content_type") == "product_media" and (
+                media or values.get("media_origin_run") or media_updates or revision.slot_updates or parsed or rerun
+                or text and re.search(r"改为|改成|修改为|修改成|调整为|调整成|提示词|时长|比例", text)
             ))
-            updates = {**money, **lang, **revision.slot_updates}
+            if contextual_media_edit and text:
+                parsed = {**explicit_revision_slots(text), **parsed}
+                if "budget_max" in parsed and (unit := find_budget_currency(text)):
+                    parsed["budget_currency"] = unit
+                media_updates = {**explicit_media_options(text).model_dump(exclude_none=True), **media_updates}
+                if not (parsed or media_updates or revision.slot_updates or rerun):
+                    raise ValueError("media revision requires explicit product, region, price, budget or media fields; arbitrary text is not a video prompt")
+            user_request = values["user_request"] if parsed or contextual_media_edit else text or values["user_request"]
+            supplied = {**parsed, **revision.slot_updates}
+            updates = slot_patch(values.get("slot_values", {}), supplied)
+            previous_options = {key: value for key, value in (plan.get("media_options") or {}).items() if value is not None}
+            current_media = {**(values.get("media_request") or {}), **previous_options}
+            media_updates = {key: value for key, value in media_updates.items() if value != current_media.get(key)}
             choice = values.get("market_choice", {})
             decision = values.get("market_decision", {})
             if updates.get("product_id") and decision and user_request == values["user_request"]:
@@ -289,16 +300,13 @@ class AgentApplication:
                 choice = {}
             overrides = {**values.get("slot_overrides", {}), **updates}
             currency = values.get("budget_currency_override") if user_request == values["user_request"] else None
-            if "budget_max" in money:
-                currency = find_budget_currency(text, create_content=plan["create_content"]) or currency
-                if currency and "budget_currency" not in updates:
-                    updates["budget_currency"] = currency
-                    overrides["budget_currency"] = currency
-            needs_requote = (bool(values.get("quote")) and not _valid_pending_quote(values, run_id)
+            if "budget_currency" in updates:
+                currency = updates["budget_currency"]
+            needs_requote = (bool(values.get("quote")) and not media and not _valid_pending_quote(values, run_id)
                              or values.get("business_code") in {"PRODUCT_FACTS_CHANGED", "QUOTE_REFRESH_REQUIRED",
                                                                 "QUOTE_NOT_CONFIRMABLE", "QUOTE_EXPIRED"})
-            if (not needs_requote and not contextual_media_edit and user_request == values["user_request"]
-                    and overrides == values.get("slot_overrides", {}) and currency == values.get("budget_currency_override")):
+            if (not needs_requote and user_request == values["user_request"] and not updates and not media_updates
+                    and not (media and rerun)):
                 return _snapshot_response(run_id, previous)
             state = {"run_id": run_id, "user_request": user_request, "slot_updates": updates, "budget_currency_override": currency,
                      "market_choice": choice,
@@ -331,25 +339,19 @@ class AgentApplication:
                                 video_prompt=source["videoPrompt"], aspect_ratio=source["aspectRatio"],
                                 duration_seconds=source["durationSeconds"], budget_max=plan["budget_max"],
                             ).model_dump(mode="json")
-                    explicit_slots = explicit_revision_slots(text)
-                    explicit_media = explicit_media_options(text).model_dump(exclude_none=True)
-                    if text and not (explicit_slots or explicit_media or revision.slot_updates or media_updates
-                                     or re.fullmatch(r"(?:请)?(?:重跑|重试)(?:失败的?)?(?:图片|视频|媒体|任务|节点|子图|流程)?[。！!]?", text)):
-                        raise ValueError("media revision requires explicit product, region, price, budget or media fields; arbitrary text is not a video prompt")
-                    updates = {**explicit_slots, **updates}
-                    media_updates = {**explicit_media, **media_updates}
-                    if not quoted_request:
-                        media_updates = {**plan.get("media_options", {}), **media_updates}
-                    overrides = {**values.get("slot_overrides", {}), **updates}
+                    media_updates = {**previous_options, **media_updates}
+                    if "target_language" in updates:
+                        # Rebuild generated prompts using the new brief. Keep only explicit media choices.
+                        base_request = {}
                     state.update({
                         "slot_updates": updates,
                         "media_origin_run": origin or {},
                         "media_revision_context": {
                             "request": base_request, "slots": base_slots, "plan": plan, "updates": media_updates,
-                            "budget_currency": find_budget_currency(text) or plan.get("budget_currency"),
+                            "budget_currency": updates.get("budget_currency", plan.get("budget_currency")),
                         },
                     })
-                    fingerprint_input.update(slot_updates=overrides, media_updates=media_updates)
+                    fingerprint_input["media_updates"] = media_updates
                 else:
                     state.update({"media_revision_context": {}, "media_origin_run": {}})
                 state["request_fingerprint"] = _request_fingerprint(fingerprint_input)

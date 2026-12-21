@@ -296,6 +296,32 @@ def language_revision_slots(text: str) -> dict[str, str]:
     return {}
 
 
+def cost_language_revision(text: str, create_content: bool) -> dict[str, object]:
+    """Treat a request as a patch only when no new creative instruction remains."""
+    remaining = _BUDGET.sub("", _PRICE.sub("", text))
+    if not create_content:
+        remaining = _BARE_LIMIT.sub("", remaining)
+    language = language_revision_slots(re.sub(r"并且|以及|并|和", "", remaining))
+    updates = (request_amounts(text, create_content) if language else money_revision_slots(text, create_content))
+    result: dict[str, object] = {**updates, **language}
+    if "budget_max" in updates and (unit := find_budget_currency(text, create_content=create_content)):
+        result["budget_currency"] = unit
+    if "product_max_price" in updates and (unit := find_product_currency(text, create_content=create_content)):
+        result["product_currency"] = unit
+    return result
+
+
+def creative_requirements(text: str, language: str) -> str:
+    # Payment caps are not copy instructions. Avoid feeding a superseded language into a new brief.
+    text = _BUDGET.sub("", _PRICE.sub("", text))
+    aliases = "|".join(re.escape(term) for term, _ in _LANGUAGE_ALIASES)
+    tag = r"[A-Za-z]{2}(?:-[A-Za-z]{2})?"
+    language_field = r"(?:目标)?(?:语种|语言)" + _CHANGE + f"(?:{aliases}|{tag})(?![A-Za-z])"
+    text = re.sub(language_field, lambda _: f"目标语种 {language}", text)
+    return re.sub(f"(?:{aliases}|{_BCP47_TAG.pattern})(?=\\s*(?:版|口播|脚本|文案|视频|内容|字幕|配音))",
+                  lambda _: language, text).strip(" ，,；;。")
+
+
 def explicit_revision_slots(text: str) -> dict[str, object]:
     updates: dict[str, object] = {}
     text = without_media_fields(text)

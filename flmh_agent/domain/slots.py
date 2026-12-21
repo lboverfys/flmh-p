@@ -12,7 +12,8 @@ PRODUCT_SLOTS = ("product", "product_id", "region", "product_max_price", "produc
 CONTENT_SLOTS = (*PRODUCT_SLOTS, "target_language")
 SLOT_NAMES = (*PRODUCT_SLOTS, "target_language", "budget_max", "budget_currency")
 INVALIDATION_ORDER = (
-    "product_results", "product_trends", "product_creators", "selected_product", "content_brief", "quote", "confirmation",
+    "product_results", "product_trends", "product_creators", "selected_product", "knowledge_result", "rule_cache",
+    "content_brief", "quote", "confirmation",
     "confirmed_quote", "content_task", "task_status", "summary", "product_history", "product_detail",
     "media_request", "media_run", "media_status", "product_daily",
 )
@@ -21,6 +22,8 @@ SLOT_DEPENDENCIES = {
     "product_trends": PRODUCT_SLOTS,
     "product_creators": PRODUCT_SLOTS,
     "selected_product": PRODUCT_SLOTS,
+    "knowledge_result": CONTENT_SLOTS,
+    "rule_cache": CONTENT_SLOTS,
     "content_brief": CONTENT_SLOTS,
     "quote": SLOT_NAMES,
     "confirmation": SLOT_NAMES,
@@ -112,6 +115,12 @@ def slot_changes(current: dict[str, Any] | None, updates: dict[str, Any] | None)
     before = normalize_slots(current)
     after = normalize_slots({**before, **(updates or {})})
     return after, {name for name in SLOT_NAMES if before[name] != after[name]}
+
+
+def slot_patch(current: dict[str, Any], supplied: dict[str, Any]) -> dict[str, Any]:
+    """Compare only supplied keys. A changed key with None clears even an inferred value."""
+    after, changed = slot_changes(current, supplied)
+    return {name: after[name] for name in supplied if name in changed}
 
 
 def invalidated_conclusions(changed: set[str]) -> list[str]:
