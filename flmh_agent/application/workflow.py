@@ -584,6 +584,15 @@ def build_workflow(
         try:
             return await request_quote(state)
         except ContentBusinessError as exc:
+            if exc.status == 409 and exc.code in {"QUOTE_NOT_CONFIRMABLE", "MEDIA_CONFIGURATION_CHANGED"}:
+                # Java may have persisted the quote before the Agent lost its receipt. Fence it before editing.
+                scope = {"runId": state["run_id"], "revision": state["revision"]}
+                closed = await tools.invalidate_quote(scope, None)
+                if closed.get("status") != "CANCELLED":
+                    raise RuntimeError("replayed quote was not closed") from exc
+                return {"required_slots": ["quote"], "error": "原报价已失效或媒体配置已变化，请核对条件并重新报价。",
+                        "business_code": exc.code, "budget_ok": False, "quote": {}, "idempotency_key": "",
+                        "confirmation_request": {}, "confirmed_quote": {}, "confirmation": {}}
             if exc.status == 409 and exc.code in {"PRODUCT_FACTS_CHANGED", "HANDOFF_SOURCE_INVALID", "BRIEF_DIGEST_MISMATCH", "RULE_EVIDENCE_CHANGED"}:
                 return {"error": "商品或原稿无法核对，请刷新后重新选择。", "required_slots": ["product_id"],
                         "business_code": exc.code, "budget_ok": False, "quote": {}, "idempotency_key": "",

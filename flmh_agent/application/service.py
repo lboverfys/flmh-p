@@ -347,8 +347,8 @@ class AgentApplication:
             if "budget_currency" in updates:
                 currency = updates["budget_currency"]
             needs_requote = (bool(values.get("quote")) and not media and not _valid_pending_quote(values, run_id)
-                             or values.get("business_code") in {"PRODUCT_FACTS_CHANGED", "QUOTE_REFRESH_REQUIRED",
-                                                                "QUOTE_NOT_CONFIRMABLE", "QUOTE_EXPIRED"})
+                             or "quote" in values.get("required_slots", [])
+                             or values.get("business_code") == "PRODUCT_FACTS_CHANGED")
             if (not needs_requote and user_request == values["user_request"] and not updates and not media_updates
                     and not (media and rerun)):
                 return _snapshot_response(run_id, previous)
