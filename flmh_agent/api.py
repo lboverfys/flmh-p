@@ -165,7 +165,9 @@ def create_app(settings: Settings | None = None, *, identity_verifier: IdentityV
         except Exception as error:
             logger.exception("Agent confirmation failed")
             return JSONResponse({"error": "confirmation_failed"}, status_code=502)
-        return JSONResponse(result, status_code=200)
+        # The workflow has already checkpointed the editable state if Java closed the quote mid-confirmation.
+        stale = result.get("status") == "needs_input" and "quote" in result.get("requiredSlots", [])
+        return JSONResponse(result, status_code=409 if stale else 200)
 
     async def get_run(request: Request) -> Response:
         try:
