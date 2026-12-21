@@ -89,7 +89,7 @@ class RuleBasedPlanner:
             return AgentPlan(summary="本地规则规划；检索已配置知识库并保留来源。", queries=[], create_content=False,
                              content_type="", knowledge_query=knowledge_query, source="RULES")
         history_id = find_history_product_id(text, slots)
-        if history_id is not None and not wants_content:
+        if history_id is not None and not (wants_content or wants_trend_dag or wants_creators_dag):
             return AgentPlan(summary="本地规则规划；查询指定商品的指标快照，保留采集时间与来源。",
                              queries=[], create_content=False, content_type="", product_history_id=history_id, source="RULES")
         detail_id = find_detail_product_id(text, slots)
@@ -101,7 +101,7 @@ class RuleBasedPlanner:
             any(term in folded for term in pure_bi_agg_terms)
             or not (wants_content or wants_trend_dag or wants_creators_dag)
         )
-        if is_bi_intent:
+        if is_bi_intent and not normalized["product_id"]:
             return AgentPlan(
                 summary="本地规则规划；将问题交给受控 BI SQL 服务。",
                 queries=[],
@@ -112,13 +112,13 @@ class RuleBasedPlanner:
                 source="RULES",
             )
         fallback_region = normalized["region"] if "region" in slots else self.default_region
-        regions = ([normalized["region"]] if "region" in slots else request_regions) or [fallback_region]
+        regions = request_regions if len(request_regions) > 1 else [fallback_region] if "region" in slots else request_regions or [fallback_region]
         if len(regions) > self.max_queries:
             raise ValueError(f"at most {self.max_queries} independent region queries are allowed")
         amounts = request_amounts(filters, wants_content)
         budget = slots.get("budget_max", amounts.get("budget_max"))
         price = amounts.get("product_max_price")
-        keyword = normalized["product"] if "product" in slots else _find_keyword(filters)
+        keyword = normalized["product"] if "product" in slots or normalized["product_id"] else _find_keyword(filters)
         regional = _regional_filters(filters, request_regions, wants_content)
         regional_keywords = "product" not in slots and any(word is not None for word, _ in regional.values())
         regional_limits = any(limit is not None for _, limit in regional.values())
@@ -312,6 +312,15 @@ def explicit_revision_slots(text: str) -> dict[str, object]:
 
 def find_budget_currency(text: str, *, create_content: bool = True) -> str | None:
     _, match = _money_matches(text, create_content)
+    return _currency(match)
+
+
+def find_product_currency(text: str, *, create_content: bool) -> str | None:
+    price, _ = _money_matches(text, create_content)
+    return _currency(price)
+
+
+def _currency(match: re.Match | None) -> str | None:
     if not match:
         return None
     unit = (match.group(1) or match.group(3) or "").upper()

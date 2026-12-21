@@ -391,9 +391,9 @@ class AgentApplication:
             source = {"source_run_id": run_id, "source_task_id": task_id,
                       "source_content_sha256": hashlib.sha256(raw_script.encode("utf-8")).hexdigest()}
             selected = dict(values.get("selected_product") or {})
-            product_id = str(req.get("product_id") or selected.get("id") or "").strip()
-            if not product_id:
-                raise ValueError("selected_product or product_id is required to hand off to media production")
+            product_id = selected.get("id")
+            if not product_id or req.get("product_id", product_id) != product_id:
+                raise RunConflictError("media handoff must use the product bound to the source script")
             plan = values.get("plan") or {}
             region = (
                 selected_query_region(values)
@@ -439,6 +439,7 @@ class AgentApplication:
                 str(req.get("video_prompt") or f"围绕 {clean_title} 拍摄短视频展示画面 卖点参考 {compact_script}"),
             ).strip()[:600]
             slot_updates: dict[str, Any] = {"product_id": product_id, "region": region, "budget_max": budget_num}
+            slot_updates.update(product_currency=selected.get("currency"), product_max_price=slots.get("product_max_price"))
             lang = req.get("target_language") or slots.get("target_language") or plan.get("target_language")
             if lang:
                 slot_updates["target_language"] = lang

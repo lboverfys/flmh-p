@@ -16,7 +16,7 @@ from flmh_agent.config import Settings
 from flmh_agent.domain.content import build_content_request
 from flmh_agent.domain.media_production import MediaOptions, MediaProductionRequest, media_status, summarize_media
 from flmh_agent.domain.models import AgentPlan, AgentState, ContentBrief, ProductQuery
-from flmh_agent.domain.planning import CREATOR_COUNT_TERMS, request_amounts
+from flmh_agent.domain.planning import CREATOR_COUNT_TERMS, find_product_currency, request_amounts
 from flmh_agent.domain.product_trend import compare_product_snapshots
 from flmh_agent.domain.selection import binding_issue
 from flmh_agent.domain.slots import (
@@ -61,7 +61,8 @@ def build_workflow(
         else:
             plan = await planner.plan(state["user_request"], overrides)
         explicit = {key: normalized[key] for key in overrides}
-        if (plan.queries and not plan.create_content and "budget_max" in explicit and "product_max_price" not in explicit
+        if (plan.queries and not plan.create_content and not explicit.get("product_id")
+                and "budget_max" in explicit and "product_max_price" not in explicit
                 and not request_amounts(state["user_request"], create_content=False)):
             # Legacy purchase forms supplied a single budget for the selected product and region.
             product_form = {"product", "region", "budget_max"} <= updates.keys()
@@ -92,6 +93,7 @@ def build_workflow(
         effective.setdefault("target_language", plan.target_language)
         price, local_prices = _query_price_limits(bound_queries)
         effective.setdefault("product_max_price", price)
+        effective.setdefault("product_currency", find_product_currency(state["user_request"], create_content=plan.create_content))
         slots, changed = slot_changes(state.get("slot_values"), effective)
         if local_prices != previous_local_prices:
             changed.add("product_max_price")
@@ -229,9 +231,12 @@ def build_workflow(
             }
         bound = None
         if product_id:
+            if not state.get("slot_overrides", {}).get("region"):
+                return {"required_slots": ["region"], "error": "请补充点选商品的目标市场后再查询。"}
             detail = await tools.get_product_detail(product_id)
             bound = detail.get("product")
-            issue = binding_issue(bound, slots)
+            limits = [q["max_price"] for q in queries if q.get("region") == slots["region"] and q.get("max_price") is not None]
+            issue = binding_issue(bound, {**slots, "product_max_price": min(limits) if limits else slots["product_max_price"]})
             if issue:
                 return {"selected_product": {}, "product_results": [], "product_results_snapshot": "",
                         "required_slots": ["product_id"], "error": f"{issue}，请重新选择商品。尚未报价。"}
@@ -251,6 +256,8 @@ def build_workflow(
                 creators[str(cleaned.get("productId") or "default")] = cleaned
             else:
                 catalog_results.append(item)
+        if bound and not any(bound in _extract_products(row) for row in catalog_results):
+            catalog_results.insert(0, {"products": [dict(bound)]})
         dependencies = {
             **_dependencies(state, "product_results"),
             "product_trends": dict(_dependencies(state, "product_trends")["product_trends"]),
@@ -272,7 +279,14 @@ def build_workflow(
             if issue:
                 return {"required_slots": ["product_id"], "error": f"{issue}，请重新选择商品。尚未报价。"}
         if selected is None:
+            if not state["plan"]["create_content"] and (state.get("product_trends") or state.get("product_creators")):
+                return {}
             return {"error": "未找到符合条件的商品，未创建内容任务。"}
+        if not product_id and state["plan"]["create_content"] and len({
+            q["region"] for q in state["plan"]["queries"] if q.get("region")
+        }) > 1:
+            return {"required_slots": ["product_id", "region"], "error": "请选定目标市场的具体商品后再报价。"}
+
         if not selected.get("id"):
             return {"error": "商品服务返回记录缺少 ID；未创建内容任务。"}
         result: dict[str, Any] = {"selected_product": selected, "conclusion_dependencies": _dependencies(state, "selected_product")}
@@ -629,6 +643,8 @@ def _media_specification(state: AgentState) -> dict[str, Any]:
 
 
 def selected_query_region(state: AgentState) -> str:
+    if region := state.get("selected_product", {}).get("region"):
+        return region
     queries = state["plan"]["queries"]
     catalog_queries = [
         query for query in queries
@@ -686,9 +702,16 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
                     prods = _extract_products(src)
                     if not prods:
                         raise ValueError("PRODUCT_BINDING_SOURCE_EMPTY")
-                    pid = prods[0].get("id")
+                    product = prods[0]
+                    if query.get("region") and product.get("region") != query["region"]:
+                        raise ValueError("PRODUCT_BINDING_MARKET_MISMATCH")
+                    pid = product.get("id")
                     if not isinstance(pid, str) or not pid.strip():
                         raise ValueError("PRODUCT_BINDING_ID_MISSING")
+                elif bound:
+                    if query.get("region") and query["region"] != bound["region"]:
+                        raise ValueError("PRODUCT_BINDING_MARKET_MISMATCH")
+                    pid = bound["id"]
                 if not isinstance(pid, str) or not pid.strip():
                     raise ValueError("PRODUCT_BINDING_ID_MISSING")
                 if tool_kind == "product_trend":
@@ -701,6 +724,8 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
                     if fn is None:
                         raise RuntimeError("product_trend tool is not available")
                     resp = dict(await fn(pid, days=days))
+                    if resp.get("productId", pid) != pid:
+                        raise ValueError("PRODUCT_BINDING_ID_MISMATCH")
                     return name, {"_kind": "product_trend", "productId": pid, **resp}, key, False
                 limit = int(query.get("creator_limit") or 20)
                 key = _fingerprint({"tool_kind": tool_kind, "product_id": pid, "limit": limit,
@@ -711,6 +736,8 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
                 if fn is None:
                     raise RuntimeError("product_creators tool is not available")
                 resp = dict(await fn(pid, limit=limit))
+                if resp.get("productId", pid) != pid:
+                    raise ValueError("PRODUCT_BINDING_ID_MISMATCH")
                 return name, {"_kind": "product_creators", "productId": pid, **resp}, key, False
 
             if bound and query.get("region") == bound["region"]:
@@ -758,6 +785,7 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
                 failures[name] = str(outcome) if str(outcome) in {
                     "CATEGORY_BINDING_SOURCE_EMPTY", "CATEGORY_BINDING_CATEGORY_MISSING", "CATEGORY_BINDING_CATEGORY_INVALID",
                     "PRODUCT_BINDING_SOURCE_EMPTY", "PRODUCT_BINDING_ID_MISSING",
+                    "PRODUCT_BINDING_MARKET_MISMATCH", "PRODUCT_BINDING_ID_MISMATCH",
                 } else type(outcome).__name__
                 del pending[name]
                 continue
@@ -781,6 +809,8 @@ def _creator_count_request(text: str) -> bool:
 def _bind_plan_slots(plan: AgentPlan, explicit: dict[str, Any], *, currency: str | None) -> AgentPlan:
     fields = {field: explicit[slot] for slot, field in (
         ("region", "region"), ("product", "keyword"), ("product_max_price", "max_price")) if slot in explicit}
+    if len({q.region for q in plan.queries if q.region}) > 1:
+        fields.pop("region", None)
     queries = []
     for query in plan.queries:
         if query.tool_kind in {"product_trend", "product_creators"}:
@@ -793,6 +823,8 @@ def _bind_plan_slots(plan: AgentPlan, explicit: dict[str, Any], *, currency: str
     return AgentPlan.model_validate({
         **plan.model_dump(),
         "queries": queries,
+        **{key: explicit.get("product_id") or value for key, value in plan.model_dump().items()
+           if key in {"product_detail_id", "product_daily_id", "product_history_id"} and value},
         "target_language": explicit.get("target_language", plan.target_language),
         "budget_max": explicit.get("budget_max", plan.budget_max),
         "budget_currency": currency or plan.budget_currency,
