@@ -535,10 +535,12 @@ def build_workflow(
                 return {"required_slots": ["product_id"], "error": "商品事实版本不完整，请刷新后重新选择。"}
         result: dict[str, Any] = {"selected_product": selected, "decision_facts": facts,
                                   "conclusion_dependencies": _dependencies(state, "selected_product")}
-        if state["plan"]["create_content"] and (
-            state["plan"]["budget_max"] is None or state["plan"]["budget_max"] < 0.01
-        ):
-            result.update(required_slots=["budget_max"], error="内容生产需要明确且至少为 0.01 的预算上限；尚未创建报价或任务。")
+        if state["plan"]["create_content"]:
+            budget = state["plan"]["budget_max"]
+            if budget is None:
+                result.update(required_slots=["budget_max"], error="请明确生产预算上限，尚未创建报价或任务。")
+            elif state["plan"]["content_type"] == "product_script" and budget < 0.01:
+                result.update(required_slots=["budget_max"], error="文本生产预算上限至少为 0.01，尚未创建报价或任务。")
         return result
 
     def content_language(state: AgentState) -> str:
@@ -614,9 +616,11 @@ def build_workflow(
                          **({"budget_currency": budget_currency} if budget_currency else {})}
         if state["plan"]["content_type"] == "product_media":
             specification = _media_specification(state)
-            if any(len(specification[name].encode("utf-16-le")) > 4000 for name in ("image_prompt", "video_prompt")):
-                return {"error": "媒体提示词（含商品信息与检索资料）超过2000字符；请缩短请求或减少检索资料后修订，尚未创建报价或任务。",
-                        "budget_ok": False}
+            oversized = [name for name in ("image_prompt", "video_prompt")
+                         if len(specification[name].encode("utf-16-le")) > 4000]
+            if oversized:
+                return {"error": "媒体提示词含商品信息后超过 2000 字符，请填写更短的图片或视频要求。尚未报价。",
+                        "required_slots": oversized, "budget_ok": False}
             specification["target_language"] = state["content_brief"]["target_language"]
             media_request = MediaProductionRequest.model_validate(specification).model_dump(mode="json", exclude_none=True)
             origin = state.get("media_origin_run")
