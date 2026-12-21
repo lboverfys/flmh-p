@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
@@ -12,14 +13,30 @@ RULE_VERSION = "marketing-claims-v2"
 EVIDENCE_LIMITS = {"id": 256, "documentId": 256, "version": 128, "sourceRef": 2048, "text": 16384, "kind": 32}
 
 
+def matches_text_task(state: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
+    submitted = state.get("content_task") or {}
+    confirmed = state.get("confirmed_quote") or {}
+    brief = state.get("content_brief") or {}
+    return bool(submitted.get("taskId") and current.get("taskId") == submitted["taskId"]
+                and submitted.get("quoteId") and current.get("quoteId") == submitted["quoteId"] == confirmed.get("quoteId")
+                and current.get("productId") and current["productId"] == (state.get("selected_product") or {}).get("id")
+                and current.get("contentType") == brief.get("content_type") == "product_script"
+                and brief.get("body") and current.get("brief") == brief["body"].strip()
+                and brief.get("target_language") and current.get("targetLanguage") == brief["target_language"]
+                and current.get("requestFingerprint")
+                and (not submitted.get("requestFingerprint") or current["requestFingerprint"] == submitted["requestFingerprint"]))
+
+
 def approved_draft_digest(task: Mapping[str, Any]) -> str | None:
     report = task.get("claimReview") or {}
     text = task.get("generatedContent")
     if (task.get("status") != "SUCCEEDED" or task.get("submissionStatus") != "ACCEPTED"
             or not isinstance(text, str) or not text.strip() or not isinstance(report, Mapping)
             or report.get("status") != "PASSED" or report.get("ruleVersion") != RULE_VERSION
-            or type(task.get("attempt")) is not int or report.get("attempt") != task["attempt"]
-            or not report.get("evidenceVersion") or not isinstance(report.get("findings"), list)
+            or type(task.get("attempt")) is not int or type(report.get("attempt")) is not int
+            or task["attempt"] < 0 or report["attempt"] != task["attempt"]
+            or not isinstance(report.get("evidenceVersion"), str) or not re.fullmatch("[0-9a-f]{64}", report["evidenceVersion"])
+            or not isinstance(report.get("findings"), list)
             or any(not isinstance(item, Mapping) or item.get("verdict") != "SUPPORTED" for item in report["findings"])):
         return None
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()

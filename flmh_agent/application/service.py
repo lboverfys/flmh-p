@@ -15,7 +15,7 @@ from langgraph.graph import START
 
 from flmh_agent.application.workflow import build_workflow, selected_query_region, upgrade_slot_checkpoint
 from flmh_agent.config import Settings
-from flmh_agent.domain.content import ContentBusinessError, approved_draft_digest
+from flmh_agent.domain.content import ContentBusinessError, approved_draft_digest, matches_text_task
 from flmh_agent.domain.market import choose_market_product
 from flmh_agent.domain.models import AgentInput, AgentState, ConfirmationInput, MediaHandoff, RevisionInput
 from flmh_agent.domain.media_production import MEDIA_TERMINAL_STATUSES, MediaProductionRequest, explicit_media_options, media_status
@@ -517,14 +517,12 @@ class AgentApplication:
             task = values.get("content_task") or {}
             final = values.get("task_status") or task
             task_id = task.get("taskId")
-            digest = approved_draft_digest(final)
-            if (snapshot.next or not task_id or final.get("taskId") != task_id or not digest or not final.get("quoteId")
-                    or final.get("quoteId") != (values.get("confirmed_quote") or {}).get("quoteId")):
+            digest = _handoff_digest(run_id, values, final)
+            if snapshot.next or not digest:
                 raise RunConflictError("请先刷新原任务，仅可转交已通过本次核验的稿件")
             async with self._tool_session() as tools:
                 current = await tools.get_task(task_id)
-            if (current.get("taskId") != task_id or current.get("quoteId") != final["quoteId"]
-                    or approved_draft_digest(current) != digest or current.get("attempt") != final.get("attempt")
+            if (_handoff_digest(run_id, values, current) != digest or current.get("attempt") != final.get("attempt")
                     or current["claimReview"]["evidenceVersion"] != final["claimReview"]["evidenceVersion"]):
                 raise RunConflictError("原稿或核验依据已变化，请重新核对")
             raw_script = current["generatedContent"]
@@ -846,6 +844,16 @@ class _LazyToolSession:
         return await (await self._connected()).revise_media_run(run_id, quote_id, idempotency_key)
 
 
+def _handoff_digest(run_id: str, values: Mapping[str, Any], task: Mapping[str, Any]) -> str | None:
+    confirmed = values.get("confirmed_quote") or {}
+    if (values.get("run_id") != run_id or type(values.get("revision")) is not int
+            or values.get("confirmation", {}).get("confirmed") is not True or confirmed.get("confirmed") is not True
+            or confirmed.get("scope") != {"runId": run_id, "revision": values["revision"]}
+            or confirmed.get("status") not in {"CONFIRMED", "CONSUMED"} or not matches_text_task(values, task)):
+        return None
+    return approved_draft_digest(task)
+
+
 def _can_retry_task(task: Mapping[str, Any]) -> bool:
     return bool(task.get("status") == "FAILED" and str(task.get("failureReason") or "").startswith("NOT_ACCEPTED:")
                 and task.get("requestFingerprint") and type(task.get("attempt")) is int)
@@ -919,7 +927,7 @@ def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
         "contentTask": values.get("content_task", {}),
         "taskStatus": values.get("task_status", {}),
         "taskRetryable": _can_retry_task(values.get("task_status", {})),
-        "handoffAllowed": approved_draft_digest(values.get("task_status", {})) is not None,
+        "handoffAllowed": _handoff_digest(run_id, values, values.get("task_status") or {}) is not None,
         **({"sourceRunId": values["source_run_id"], "sourceTaskId": values["source_task_id"],
             "sourceContentSha256": values["source_content_sha256"]} if values.get("source_run_id") else {}),
         "mediaRequest": values.get("media_request", {}),
