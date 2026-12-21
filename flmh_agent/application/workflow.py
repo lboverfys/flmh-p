@@ -40,6 +40,7 @@ def build_workflow(
     knowledge_query: KnowledgeQueryPort | None = None,
     checkpointer: Any | None = None,
     settings: Settings | None = None,
+    recover_submission: bool = False,
 ):
     graph = StateGraph(AgentState)
 
@@ -680,7 +681,8 @@ def build_workflow(
     async def confirm_quote(state: AgentState) -> dict[str, Any]:
         quote_id = _required_identifier(state["quote"], "quoteId", "id", "quote_id")
         scope = {"runId": state["run_id"], "revision": state["revision"]}
-        if state["quote"].get("scope") != scope or not state.get("budget_ok"):
+        if (state["quote"].get("scope") != scope or not state.get("budget_ok")
+                or state.get("confirmation", {}).get("confirmed") is not True):
             raise ContentBusinessError(409, "QUOTE_REVISION_CONFLICT")
         try:
             response = await tools.confirm_quote(quote_id, scope=scope)
@@ -697,8 +699,38 @@ def build_workflow(
             raise RuntimeError("content service did not confirm the quote")
         return {"confirmed_quote": dict(response), "conclusion_dependencies": _dependencies(state, "confirmed_quote")}
 
+    async def existing_submission(state: AgentState, id_field: str) -> str | None:
+        quote = state["quote"]
+        confirmed = state.get("confirmed_quote", {})
+        scope = {"runId": state["run_id"], "revision": state["revision"]}
+        digest = (quote.get("snapshot") or {}).get("inputDigest")
+        if (state.get("confirmation", {}).get("confirmed") is not True or confirmed.get("confirmed") is not True
+                or not digest or (confirmed.get("snapshot") or {}).get("inputDigest") != digest
+                or confirmed.get("quoteId") != quote["quoteId"] or state.get("idempotency_key") != quote["quoteId"]
+                or quote.get("scope") != scope or confirmed.get("scope") != scope
+                or confirmed.get("status") not in {"CONFIRMED", "CONSUMED"}):
+            raise ContentBusinessError(409, "QUOTE_REVISION_CONFLICT")
+        if not recover_submission and confirmed["status"] == "CONFIRMED":
+            return None
+        receipt = await tools.quote_receipt(quote["quoteId"], scope)
+        if (receipt.get("quoteId") != quote["quoteId"] or receipt.get("inputDigest") != digest
+                or receipt.get("contentType") != state["plan"]["content_type"]
+                or any(receipt.get(k) != v for k, v in scope.items())):
+            raise ContentBusinessError(409, "QUOTE_RECEIPT_UNVERIFIED")
+        if (receipt.get("status") == confirmed["status"] == "CONFIRMED"
+                and receipt.get("taskId") is None and receipt.get("mediaRunId") is None):
+            return None
+        if (receipt.get("status") != "CONSUMED" or not receipt.get(id_field)
+                or receipt.get("taskId") and receipt.get("mediaRunId")):
+            raise ContentBusinessError(409, "QUOTE_RECEIPT_UNVERIFIED")
+        return _required_identifier(receipt, id_field)
+
     async def submit_content_task(state: AgentState) -> dict[str, Any]:
         quote_id = _required_identifier(state["quote"], "quoteId", "id", "quote_id")
+        prior = await existing_submission(state, "taskId")
+        if prior:
+            return {"content_task": {"taskId": prior, "quoteId": quote_id},
+                    "conclusion_dependencies": _dependencies(state, "content_task")}
         task_req: dict[str, Any] = {
             "quote_id": quote_id,
             "product_id": str(state["selected_product"]["id"]),
@@ -708,27 +740,47 @@ def build_workflow(
         if state["content_brief"].get("target_language"):
             task_req["target_language"] = state["content_brief"]["target_language"]
         response = await tools.submit_task(task_req, state["idempotency_key"])
+        if response.get("quoteId") != quote_id or response.get("productId") != task_req["product_id"] or not response.get("taskId"):
+            raise ContentBusinessError(409, "QUOTE_RECEIPT_UNVERIFIED")
         return {"content_task": dict(response), "conclusion_dependencies": _dependencies(state, "content_task")}
 
     async def read_task_status(state: AgentState) -> dict[str, Any]:
         task_id = _required_identifier(state["content_task"], "taskId", "id", "task_id")
-        return {"task_status": dict(await tools.get_task(task_id)), "conclusion_dependencies": _dependencies(state, "task_status")}
+        current = dict(await tools.get_task(task_id))
+        if (current.get("taskId") != task_id or current.get("quoteId") != state["confirmed_quote"]["quoteId"]
+                or current.get("productId") != state["selected_product"]["id"]
+                or current.get("contentType") != state["plan"]["content_type"]
+                or current.get("brief") != state["content_brief"]["body"].strip()
+                or current.get("targetLanguage") != state["content_brief"]["target_language"]):
+            raise ContentBusinessError(409, "QUOTE_RECEIPT_UNVERIFIED")
+        return {"task_status": current, "conclusion_dependencies": _dependencies(state, "task_status"),
+                **({"content_task": current} if not state["content_task"].get("status") else {})}
 
     async def submit_media_run(state: AgentState) -> dict[str, Any]:
         quote_id = _required_identifier(state["quote"], "quoteId")
+        prior = await existing_submission(state, "mediaRunId")
+        if prior:
+            return {"media_run": {"runId": prior, "quoteId": quote_id},
+                    "conclusion_dependencies": _dependencies(state, "media_run")}
         origin = state.get("media_origin_run")
         if origin:
             result = await tools.revise_media_run(origin["runId"], quote_id, state["idempotency_key"])
         else:
             result = await tools.submit_media_run(quote_id, state["idempotency_key"])
+        if result.get("quoteId") != quote_id or result.get("inputFingerprint") != state["quote"]["inputFingerprint"]:
+            raise ContentBusinessError(409, "QUOTE_RECEIPT_UNVERIFIED")
         run_id = _required_identifier(result, "runId")
         return {"media_run": media_status(result, run_id),
                 "conclusion_dependencies": _dependencies(state, "media_run")}
 
     async def read_media_status(state: AgentState) -> dict[str, Any]:
         run_id = state["media_run"]["runId"]
-        return {"media_status": media_status(await tools.get_media_run(run_id), run_id),
-                "conclusion_dependencies": _dependencies(state, "media_status")}
+        current = media_status(await tools.get_media_run(run_id), run_id)
+        if (current.get("quoteId") != state["confirmed_quote"]["quoteId"]
+                or current.get("inputFingerprint") != state["quote"]["inputFingerprint"]):
+            raise ContentBusinessError(409, "QUOTE_RECEIPT_UNVERIFIED")
+        return {"media_status": current, "conclusion_dependencies": _dependencies(state, "media_status"),
+                **({"media_run": current} if not state["media_run"].get("status") else {})}
 
     def summarize(state: AgentState) -> dict[str, Any]:
         if state.get("error"):
@@ -1306,11 +1358,11 @@ def upgrade_slot_checkpoint(state: AgentState) -> AgentState:
     slots = normalize_slots({**inferred, **saved})
     versions = dict.fromkeys(SLOT_NAMES, 0) | state.get("slot_versions", {})
     dependencies = {name: {slot: snapshot.get(slot, versions[slot]) for slot in SLOT_DEPENDENCIES[name]}
-                    for name, snapshot in state.get("conclusion_dependencies", {}).items()}
+                    for name, snapshot in state.get("conclusion_dependencies", {}).items() if name in SLOT_DEPENDENCIES}
     slot_input = {**slots, "query_prices": local_prices} if local_prices else slots
     return {**state, "slot_values": slots, "slot_versions": versions, "conclusion_dependencies": dependencies,
             "slot_snapshot": _fingerprint(slot_input),
-            "input_snapshot": _fingerprint({"request": state["user_request"], "slots": slot_input})}
+            "input_snapshot": _fingerprint({"request": state.get("user_request"), "slots": slot_input})}
 
 
 def _dependencies(state: AgentState, conclusion: str) -> dict[str, dict[str, int]]:

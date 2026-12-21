@@ -117,6 +117,10 @@ class JavaGatewayClient:
         )
         return {**response, "confirmed": response.get("status") in {"CONFIRMED", "CONSUMED"}}
 
+    async def quote_receipt(self, quote_id: str, scope: Mapping[str, Any]) -> dict[str, Any]:
+        return await self._request("GET", f"/api/v1/content/quotes/{quote(quote_id, safe='')}/receipt",
+                                   params={"runId": scope["runId"], "revision": scope["revision"]})
+
     async def submit_task(self, request: Mapping[str, Any], idempotency_key: str) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "quoteId": request["quote_id"], "productId": request["product_id"],

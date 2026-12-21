@@ -17,7 +17,7 @@ from flmh_agent.domain.identity import UserIdentity, current_identity
 REQUIRED_TOOLS = {
     "product_ranking", "product_creator_observations", "product_versions", "product_candidates",
     "product_search", "product_history", "product_detail", "content_quote_create", "content_quote_confirm", "content_quote_invalidate", "content_task_submit", "content_task_get",
-    "content_task_verify", "content_task_retry",
+    "content_task_verify", "content_task_retry", "content_quote_receipt",
 }
 
 
@@ -114,6 +114,9 @@ class McpProductContentAdapter:
 
     async def invalidate_quote(self, scope: dict[str, Any], quote_id: str | None) -> dict[str, Any]:
         return await self._call("content_quote_invalidate", {"scope": scope, "quote_id": quote_id})
+
+    async def quote_receipt(self, quote_id: str, scope: dict[str, Any]) -> dict[str, Any]:
+        return await self._call("content_quote_receipt", {"quote_id": quote_id, "scope": scope})
 
     async def submit_task(self, request: dict[str, Any], idempotency_key: str) -> dict[str, Any]:
         return await self._call("content_task_submit", {**request, "idempotency_key": idempotency_key})

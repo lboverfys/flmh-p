@@ -93,6 +93,8 @@ class AgentApplication:
             original = previous.values.get("initial_request_fingerprint", previous.values.get("request_fingerprint"))
             if original != fingerprint:
                 raise RunConflictError("run_id already belongs to a different request")
+            if _checkpoint_gap(run_id, previous):
+                return _snapshot_response(run_id, previous)
             if tuple(previous.next) == ("create_quote",) and previous.values.get("run_id") == run_id:
                 async with self._tool_session() as tools:
                     result = await self._graph(tools).ainvoke(None, config=graph_config, **self._production_checkpoint_options())
@@ -129,9 +131,16 @@ class AgentApplication:
             raise RunConflictError("confirmation refers to a stale or different quote")
         current = previous.values.get("confirmation", {}).get("confirmed")
         if "request_confirmation" not in previous.next:
-            if current is decision.confirmed and not previous.next:
-                return _response(run_id, previous.values)
+            if current is decision.confirmed:
+                if not previous.next:
+                    return _snapshot_response(run_id, previous)
+                if decision.confirmed and set(previous.next) <= {
+                    "confirm_quote", "submit_content_task", "submit_media_run", "read_task_status", "read_media_status", "summarize",
+                }:
+                    return await self._resume_locked(run_id, previous)
             raise RunConflictError("run is not waiting for this confirmation")
+        if decision.confirmed and _checkpoint_gap(run_id, previous):
+            return _snapshot_response(run_id, previous)
         if decision.confirmed and not _valid_pending_quote(previous.values, run_id):
             raise RunConflictError("quote expired or stale; obtain a new quote")
         async with self._tool_session() as tools:
@@ -150,33 +159,39 @@ class AgentApplication:
             previous = await graph.aget_state(graph_config)
             if not previous.values:
                 raise RunNotFoundError("run_id does not exist")
-            if "request_confirmation" in previous.next:
-                raise RunConflictError("waiting for confirmation; use the confirmation endpoint")
-            if previous.values.get("read_incomplete"):
-                return _snapshot_response(run_id, previous)
-            failed_queries = previous.values.get("query_failures")
-            if not previous.next and not failed_queries:
-                return await self._refresh_task(run_id, previous)
-            async with self._tool_session() as tools:
-                graph = self._graph(tools)
-                write_options = self._production_checkpoint_options()
-                if write_options and "plan_request" in previous.next:
-                    # Planning failed or was interrupted. Its replacement plan may be read-only.
-                    result = await graph.ainvoke(None, config=graph_config, interrupt_before=["create_quote"])
-                    if not result["plan"]["create_content"]:
-                        return _response(run_id, result)
-                    previous = await graph.aget_state(graph_config)
-                    if "create_quote" not in previous.next:
-                        return _snapshot_response(run_id, previous)
-                elif failed_queries:
-                    await graph.aupdate_state(graph_config, {"query_failures": {}, "error": "", "required_slots": []},
-                                              as_node="plan_request")
-                read_only_tail = {"read_task_status", "read_media_status", "summarize"}
-                can_write = previous.values.get("plan", {}).get("create_content") and (
-                    failed_queries or any(step not in read_only_tail for step in previous.next))
-                options = write_options if can_write else {}
-                result = await graph.ainvoke(None, config=graph_config, **options)
-            return _response(run_id, result)
+            return await self._resume_locked(run_id, previous)
+
+    async def _resume_locked(self, run_id: str, previous: Any) -> dict[str, Any]:
+        if _checkpoint_gap(run_id, previous):
+            return _snapshot_response(run_id, previous)
+        graph_config = self._config(run_id)
+        if "request_confirmation" in previous.next:
+            raise RunConflictError("waiting for confirmation; use the confirmation endpoint")
+        if previous.values.get("read_incomplete"):
+            return _snapshot_response(run_id, previous)
+        failed_queries = previous.values.get("query_failures")
+        if not previous.next and not failed_queries:
+            return await self._refresh_task(run_id, previous)
+        async with self._tool_session() as tools:
+            graph = self._graph(tools, recover_submission=True)
+            write_options = self._production_checkpoint_options()
+            if write_options and "plan_request" in previous.next:
+                # Planning failed or was interrupted. Its replacement plan may be read-only.
+                result = await graph.ainvoke(None, config=graph_config, interrupt_before=["create_quote"])
+                if not result["plan"]["create_content"]:
+                    return _response(run_id, result)
+                previous = await graph.aget_state(graph_config)
+                if "create_quote" not in previous.next:
+                    return _snapshot_response(run_id, previous)
+            elif failed_queries:
+                await graph.aupdate_state(graph_config, {"query_failures": {}, "error": "", "required_slots": []},
+                                          as_node="plan_request")
+            read_only_tail = {"read_task_status", "read_media_status", "summarize"}
+            can_write = previous.values.get("plan", {}).get("create_content") and (
+                failed_queries or any(step not in read_only_tail for step in previous.next))
+            options = write_options if can_write else {}
+            result = await graph.ainvoke(None, config=graph_config, **options)
+        return _response(run_id, result)
 
     async def get(self, run_id: str, *, identity: UserIdentity | None = None) -> dict[str, Any] | None:
         self._validate_run_id(run_id)
@@ -237,6 +252,10 @@ class AgentApplication:
 
     async def _synchronize_snapshot(self, run_id: str, snapshot: Any, record: SessionRecord | None) -> SessionRecord:
         owner = current_identity().user_id
+        if not snapshot.values.get("user_request"):
+            if record is not None:
+                return record
+            raise RunConflictError("历史运行缺少原始请求，请补充信息后重新发起")
         if record is None:
             title = " ".join(snapshot.values["user_request"].split())[:80]
             await self.session_directory.reserve(owner, run_id, title)
@@ -258,7 +277,9 @@ class AgentApplication:
             previous = await self._graph(_DisconnectedTools()).aget_state(graph_config)
             if not previous.values:
                 raise RunNotFoundError("run_id does not exist")
-            if previous.values.get("revision", 0) != revision.expected_revision:
+            if not previous.values.get("user_request") or previous.values.get("run_id") != run_id:
+                raise RunConflictError("历史运行缺少可核对的输入，请补充信息后重新发起")
+            if previous.values.get("revision") != revision.expected_revision:
                 raise RunConflictError("revision changed; reload the current run before editing")
             values = upgrade_slot_checkpoint(previous.values)
             media = values.get("media_run")
@@ -395,16 +416,18 @@ class AgentApplication:
             return _response(run_id, result)
 
     async def _refresh_task(self, run_id: str, snapshot: Any) -> dict[str, Any]:
+        if snapshot.next:
+            return _snapshot_response(run_id, snapshot)
         media = snapshot.values.get("media_run")
         if media:
-            if not snapshot.next and snapshot.values.get("media_status", {}).get("status") in MEDIA_TERMINAL_STATUSES:
+            if snapshot.values.get("media_status", {}).get("status") in MEDIA_TERMINAL_STATUSES:
                 return _snapshot_response(run_id, snapshot)
             async with self._tool_session() as tools:
                 current = media_status(await tools.get_media_run(media["runId"]), media["runId"])
                 return await self._save_media_status(run_id, tools, current)
         task = snapshot.values.get("content_task") or {}
         status = snapshot.values.get("task_status", {}).get("status")
-        if (snapshot.next or not task or status in {"FAILED", "CANCELLED", "CONTENT_BLOCKED"}
+        if (not task or status in {"FAILED", "CANCELLED", "CONTENT_BLOCKED"}
                 or status == "SUCCEEDED" and snapshot.values["task_status"].get("submissionStatus")):
             return _snapshot_response(run_id, snapshot)
         task_id = task["taskId"]
@@ -422,7 +445,10 @@ class AgentApplication:
             current = snapshot.values.get("task_status") or task
             task_id = task.get("taskId")
             if (snapshot.next or not task_id or current.get("taskId") != task_id
-                    or snapshot.values.get("media_run") or not snapshot.values.get("confirmed_quote")):
+                    or snapshot.values.get("media_run") or not task.get("quoteId")
+                    or current.get("quoteId") != task["quoteId"]
+                    or snapshot.values.get("confirmed_quote", {}).get("quoteId") != task["quoteId"]
+                    or snapshot.values.get("confirmation", {}).get("confirmed") is not True):
                 raise RunConflictError("a confirmed text task is required")
             async with self._tool_session() as tools:
                 if action == "verify":
@@ -449,10 +475,14 @@ class AgentApplication:
             if not snapshot.values:
                 raise RunNotFoundError("run_id does not exist")
             media = snapshot.values.get("media_run")
-            if snapshot.next or not media or not snapshot.values.get("confirmed_quote"):
+            if (snapshot.next or not media or not media.get("quoteId")
+                    or snapshot.values.get("confirmed_quote", {}).get("quoteId") != media["quoteId"]
+                    or snapshot.values.get("confirmation", {}).get("confirmed") is not True):
                 raise RunConflictError("a confirmed media run must finish its current Agent step first")
             async with self._tool_session() as tools:
                 current = media_status(await tools.get_media_run(media["runId"]), media["runId"])
+                if current.get("quoteId") != media["quoteId"] or current.get("inputFingerprint") != media.get("inputFingerprint"):
+                    raise RunConflictError("媒体回执与原报价不一致，请先核实")
                 if current["status"] in MEDIA_TERMINAL_STATUSES:
                     return await self._save_media_status(run_id, tools, current)
                 if verify:
@@ -556,8 +586,9 @@ class AgentApplication:
         async with self._run_scope(new_run_id, user):
             return await self._start_locked(new_run_id, {"user_request": media_user_request, "slot_updates": slot_updates}, source=source)
 
-    def _graph(self, tools: ProductContentPort):
+    def _graph(self, tools: ProductContentPort, *, recover_submission: bool = False):
         return build_workflow(
+            recover_submission=recover_submission,
             planner=self.planner,
             tools=tools,
             bi_query=self.bi_query,
@@ -654,6 +685,9 @@ class _DisconnectedTools:
         raise RuntimeError("state lookup does not use the content tools")
 
     async def invalidate_quote(self, scope: Mapping[str, Any], quote_id: str | None) -> Mapping[str, Any]:
+        raise RuntimeError("state lookup does not use the content tools")
+
+    async def quote_receipt(self, quote_id: str, scope: Mapping[str, Any]) -> Mapping[str, Any]:
         raise RuntimeError("state lookup does not use the content tools")
 
     async def submit_task(self, request: Mapping[str, Any], idempotency_key: str) -> Mapping[str, Any]:
@@ -775,6 +809,9 @@ class _LazyToolSession:
 
     async def invalidate_quote(self, scope: Mapping[str, Any], quote_id: str | None) -> Mapping[str, Any]:
         return await (await self._connected()).invalidate_quote(scope, quote_id)
+
+    async def quote_receipt(self, quote_id: str, scope: Mapping[str, Any]) -> Mapping[str, Any]:
+        return await (await self._connected()).quote_receipt(quote_id, scope)
 
     async def submit_task(self, request: Mapping[str, Any], idempotency_key: str) -> Mapping[str, Any]:
         return await (await self._connected()).submit_task(request, idempotency_key)
@@ -907,6 +944,57 @@ def _validate_session_version(value: int) -> None:
         raise ValueError("session version must be a positive integer")
 
 
+def _checkpoint_gap(run_id: str, snapshot: Any) -> str | None:
+    state = snapshot.values
+    pending = set(snapshot.next)
+    if not pending and not state.get("query_failures"):
+        return None
+    if (state.get("run_id") != run_id or type(state.get("revision")) is not int
+            or not state.get("request_fingerprint") or not state.get("user_request")):
+        return "user_request"
+    if not pending.intersection({"create_quote", "request_confirmation", "confirm_quote",
+                                 "submit_content_task", "submit_media_run", "read_task_status", "read_media_status"}):
+        return None
+    plan = state.get("plan") or {}
+    product = state.get("selected_product") or {}
+    brief = state.get("content_brief") or {}
+    slots = state.get("slot_values") or {}
+    if not product.get("id") or slots.get("product_id") != product["id"] or slots.get("region") != product.get("region"):
+        return "product_id"
+    if plan.get("budget_max") is None or plan.get("budget_max") != slots.get("budget_max"):
+        return "budget_max"
+    if (not brief.get("body") or not brief.get("target_language") or not brief.get("draft_digest")
+            or not brief.get("evidence_version") or not brief.get("facts") or brief["facts"] != state.get("decision_facts")
+            or not state.get("content_input_snapshot") or plan.get("content_type") != brief.get("content_type")):
+        return "user_request"
+    if pending == {"create_quote"}:
+        return None
+    quote = state.get("quote") or {}
+    frozen = quote.get("snapshot") or {}
+    scope = {"runId": run_id, "revision": state["revision"]}
+    if (not state.get("budget_ok") or state.get("required_slots") or not frozen.get("inputDigest")
+            or not quote.get("quoteId") or quote.get("scope") != scope or quote.get("productId") != product["id"]
+            or quote.get("quoteId") != state.get("idempotency_key")
+            or (frozen.get("reference") or {}).get("draftDigest") != brief["draft_digest"]
+            or (frozen.get("reference") or {}).get("evidenceVersion") != brief["evidence_version"]
+            or (frozen.get("reference") or {}).get("targetLanguage") != brief["target_language"]
+            or plan.get("content_type") == "product_media" and not quote.get("inputFingerprint")):
+        return "quote"
+    if "request_confirmation" in pending:
+        return None
+    if state.get("confirmation", {}).get("confirmed") is not True:
+        return "quote"
+    if "confirm_quote" not in pending:
+        confirmed = state.get("confirmed_quote") or {}
+        if (confirmed.get("confirmed") is not True or confirmed.get("quoteId") != quote["quoteId"]
+                or confirmed.get("scope") != scope or (confirmed.get("snapshot") or {}).get("inputDigest") != frozen["inputDigest"]):
+            return "quote"
+    if ("read_task_status" in pending and not state.get("content_task", {}).get("taskId")
+            or "read_media_status" in pending and not state.get("media_run", {}).get("runId")):
+        return "quote"
+    return None
+
+
 def _valid_pending_quote(values: Mapping[str, Any], run_id: str) -> bool:
     quote = values.get("quote") or {}
     if (not values.get("budget_ok") or quote.get("status") != "PENDING_CONFIRMATION"
@@ -924,6 +1012,10 @@ def _valid_pending_quote(values: Mapping[str, Any], run_id: str) -> bool:
 
 def _snapshot_response(run_id: str, snapshot: Any) -> dict[str, Any]:
     response = _response(run_id, snapshot.values)
+    if missing := _checkpoint_gap(run_id, snapshot):
+        return {**response, "status": "needs_input", "requiredSlots": [missing],
+                "quote": {}, "confirmationRequest": None, "handoffAllowed": False,
+                "error": "历史运行的关键信息缺失或不符，请补充输入并重新发起。已有提交需先核实原报价。"}
     if snapshot.next:
         interrupted = "request_confirmation" in snapshot.next
         response["status"] = "awaiting_confirmation" if interrupted else "retryable"

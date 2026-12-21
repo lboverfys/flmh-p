@@ -175,6 +175,11 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         """Read bounded persisted daily observations and scores for one source. Missing days remain absent."""
         return await gateway.get_product_daily(product_id, source, limit=limit, before_date=before_date)
 
+    @server.tool(name="content_quote_receipt")
+    async def content_quote_receipt(quote_id: str, scope: dict[str, Any]) -> dict[str, Any]:
+        """Read the original production receipt for one authenticated Agent revision."""
+        return await _content_result(gateway.quote_receipt(quote_id, scope))
+
     @server.tool(name="content_task_submit")
     async def content_task_submit(
         quote_id: str,
