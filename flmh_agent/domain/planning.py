@@ -302,6 +302,7 @@ def money_revision_slots(text: str, create_content: bool) -> dict[str, float]:
 def find_target_language(text: str) -> str | None:
     if not text:
         return None
+    text = re.sub(r"(?:商品|产品|product)\s*(?:ID|编号|标识)\s*[:：=]?\s*[A-Za-z0-9_.:-]+", " ", text, flags=re.I)
     for phrase, code in _LANGUAGE_ALIASES:
         if phrase in text:
             return code
@@ -364,12 +365,18 @@ def revision_fields(text: str, create_content: bool) -> dict[str, object]:
 def creative_requirements(text: str, language: str) -> str:
     # Payment caps are not copy instructions. Avoid feeding a superseded language into a new brief.
     text = _BUDGET.sub("", _PRICE.sub("", text))
+    return language_directives(text, language).strip(" ，,；;。")
+
+
+def language_directives(text: str, language: str) -> str:
     aliases = "|".join(re.escape(term) for term, _ in _LANGUAGE_ALIASES)
     tag = r"[A-Za-z]{2}(?:-[A-Za-z]{2})?"
     language_field = r"(?:目标)?(?:语种|语言)" + _CHANGE + f"(?:{aliases}|{tag})(?![A-Za-z])"
     text = re.sub(language_field, lambda _: f"目标语种 {language}", text)
-    return re.sub(f"(?:{aliases}|{_BCP47_TAG.pattern})(?=\\s*(?:版|口播|脚本|文案|视频|内容|字幕|配音))",
-                  lambda _: language, text).strip(" ，,；;。")
+    target = f"(?:{aliases}|{_BCP47_TAG.pattern})"
+    text = re.sub(rf"((?:使用|采用|改用|用|以)\s*){target}(?![A-Za-z])", lambda m: m[1] + language, text)
+    return re.sub(rf"{target}(?=\s*(?:的)?(?:版|口播|脚本|文案|视频|内容|字幕|配音|旁白|解说))",
+                  lambda _: language, text)
 
 
 def explicit_revision_slots(text: str) -> dict[str, object]:

@@ -19,7 +19,10 @@ from flmh_agent.domain.content import RULE_VERSION, ContentBusinessError, bind_b
 from flmh_agent.domain.media_production import MediaOptions, MediaProductionRequest, media_status, summarize_media
 from flmh_agent.domain.models import AgentPlan, AgentState, ContentBrief, ProductQuery, ReadDecision
 from flmh_agent.domain.routing import execution_route, next_read
-from flmh_agent.domain.planning import CREATOR_COUNT_TERMS, creative_requirements, explicit_product_id, find_product_currency, regional_currencies, request_amounts, requested_window
+from flmh_agent.domain.planning import (
+    CREATOR_COUNT_TERMS, creative_requirements, explicit_product_id, find_product_currency, language_directives,
+    regional_currencies, request_amounts, requested_window,
+)
 from flmh_agent.domain.regions import request_regions
 from flmh_agent.domain.product_trend import compare_product_snapshots
 from flmh_agent.domain.selection import binding_issue, search_term
@@ -1085,7 +1088,12 @@ def _media_specification(state: AgentState) -> dict[str, Any]:
                          "aspect_ratio": "9:16", "duration_seconds": 6}
     options = MediaOptions.model_validate(state["plan"].get("media_options", {})).model_dump(exclude_none=True)
     for field, value in options.items():
-        specification[field] = product_context + value if field in {"image_prompt", "video_prompt"} else value
+        if field in {"image_prompt", "video_prompt"}:
+            if "target_language" in state.get("slot_overrides", {}):
+                value = language_directives(value, state["content_brief"]["target_language"])
+            specification[field] = product_context + value
+        else:
+            specification[field] = value
     specification.update(product_id=str(product["id"]), budget_max=state["plan"]["budget_max"])
     return specification
 
@@ -1112,8 +1120,9 @@ def _validate_media_revision_quote(quote: Mapping[str, Any], origin: Mapping[str
         raise ValueError("media revision quote contains an unsupported reused node")
     if "image" in reused:
         source = origin["input"]
-        unchanged = all(request[field] == source[remote] for field, remote in (
-            ("product_id", "productId"), ("image_prompt", "imagePrompt"), ("aspect_ratio", "aspectRatio")))
+        unchanged = (source.get("targetLanguage") == request.get("target_language")
+                     and all(request[field] == source[remote] for field, remote in (
+                         ("product_id", "productId"), ("image_prompt", "imagePrompt"), ("aspect_ratio", "aspectRatio"))))
         succeeded = any(node.get("nodeKey") == "image" and node.get("status") in {"SUCCEEDED", "MOCKED"}
                         for node in origin["nodes"])
         if not unchanged or not succeeded or quote.get("executionMode") != origin.get("executionMode"):
