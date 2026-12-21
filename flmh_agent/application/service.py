@@ -365,11 +365,38 @@ class AgentApplication:
             return _snapshot_response(run_id, snapshot)
         task_id = task["taskId"]
         async with self._tool_session() as tools:
-            graph = self._graph(tools)
-            current = dict(await tools.get_task(task_id))
-            await graph.aupdate_state(self._config(run_id, trace=False), {"task_status": current}, as_node="read_task_status")
-            result = await graph.ainvoke(None, self._config(run_id, trace=False))
-        return _response(run_id, result)
+            return await self._save_task_status(run_id, tools, task_id, await tools.get_task(task_id))
+
+    async def text_action(self, run_id: str, action: str, *, expected_attempt: int | None = None,
+                          identity: UserIdentity | None = None) -> dict[str, Any]:
+        self._validate_run_id(run_id)
+        async with self._run_scope(run_id, identity):
+            snapshot = await self._graph(_DisconnectedTools()).aget_state(self._config(run_id, trace=False))
+            if not snapshot.values:
+                raise RunNotFoundError("run_id does not exist")
+            task = snapshot.values.get("content_task") or {}
+            current = snapshot.values.get("task_status") or task
+            task_id = task.get("taskId")
+            if (snapshot.next or not task_id or current.get("taskId") != task_id
+                    or snapshot.values.get("media_run") or not snapshot.values.get("confirmed_quote")):
+                raise RunConflictError("a confirmed text task is required")
+            async with self._tool_session() as tools:
+                if action == "verify":
+                    updated = await tools.verify_task(task_id)
+                elif action == "retry" and _can_retry_task(current) and current.get("attempt") == expected_attempt:
+                    updated = await tools.retry_task(task_id, current["requestFingerprint"], current["attempt"])
+                else:
+                    raise RunConflictError("only a verified non-acceptance of the current attempt can be retried")
+                return await self._save_task_status(run_id, tools, task_id, updated)
+
+    async def _save_task_status(self, run_id: str, tools: ProductContentPort, task_id: str,
+                                current: Mapping[str, Any]) -> dict[str, Any]:
+        if current.get("taskId") != task_id:
+            raise RunConflictError("content task response does not match the original submission")
+        graph = self._graph(tools)
+        config = self._config(run_id, trace=False)
+        await graph.aupdate_state(config, {"task_status": dict(current)}, as_node="read_task_status")
+        return _response(run_id, await graph.ainvoke(None, config, **self._production_checkpoint_options()))
 
     async def advance_media(self, run_id: str, *, verify: bool = False, identity: UserIdentity | None = None) -> dict[str, Any]:
         self._validate_run_id(run_id)
@@ -579,6 +606,12 @@ class _DisconnectedTools:
     async def get_task(self, task_id: str) -> Mapping[str, Any]:
         raise RuntimeError("state lookup does not use the content tools")
 
+    async def verify_task(self, task_id: str) -> Mapping[str, Any]:
+        raise RuntimeError("state lookup does not use the content tools")
+
+    async def retry_task(self, task_id: str, fingerprint: str, attempt: int) -> Mapping[str, Any]:
+        raise RuntimeError("state lookup does not use the content tools")
+
     async def create_media_quote(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         raise RuntimeError("state lookup does not use the media tools")
 
@@ -681,6 +714,12 @@ class _LazyToolSession:
     async def get_task(self, task_id: str) -> Mapping[str, Any]:
         return await (await self._connected()).get_task(task_id)
 
+    async def verify_task(self, task_id: str) -> Mapping[str, Any]:
+        return await (await self._connected()).verify_task(task_id)
+
+    async def retry_task(self, task_id: str, fingerprint: str, attempt: int) -> Mapping[str, Any]:
+        return await (await self._connected()).retry_task(task_id, fingerprint, attempt)
+
     async def create_media_quote(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         return await (await self._connected()).create_media_quote(request)
 
@@ -698,6 +737,11 @@ class _LazyToolSession:
 
     async def revise_media_run(self, run_id: str, quote_id: str, idempotency_key: str) -> Mapping[str, Any]:
         return await (await self._connected()).revise_media_run(run_id, quote_id, idempotency_key)
+
+
+def _can_retry_task(task: Mapping[str, Any]) -> bool:
+    return bool(task.get("status") == "FAILED" and str(task.get("failureReason") or "").startswith("NOT_ACCEPTED:")
+                and task.get("requestFingerprint") and type(task.get("attempt")) is int)
 
 
 def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
@@ -720,6 +764,9 @@ def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
         "runId": run_id,
         "status": ("needs_configuration" if values.get("configuration_todos") else "retryable" if values.get("query_failures") else "needs_input" if values.get("required_slots") else "awaiting_confirmation" if pending_confirmation
                    else "needs_verification" if values.get("media_status", {}).get("status") == "SUBMISSION_UNKNOWN"
+                   or values.get("task_status", {}).get("status") == "SUBMISSION_UNKNOWN"
+                   else "retryable" if _can_retry_task(values.get("task_status", {}))
+                   else "failed" if values.get("task_status", {}).get("status") == "FAILED"
                    else "processing" if values.get("media_run") and values.get("media_status", {}).get("status") not in MEDIA_TERMINAL_STATUSES
                    else "processing" if values.get("content_task") and values.get("task_status", {}).get("status") not in {"SUCCEEDED", "FAILED", "CANCELLED"}
                    else "completed"),
@@ -746,6 +793,7 @@ def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
         "businessCode": values.get("business_code") or None,
         "contentTask": values.get("content_task", {}),
         "taskStatus": values.get("task_status", {}),
+        "taskRetryable": _can_retry_task(values.get("task_status", {})),
         **({"sourceRunId": values["source_run_id"], "sourceTaskId": values["source_task_id"],
             "sourceContentSha256": values["source_content_sha256"]} if values.get("source_run_id") else {}),
         "mediaRequest": values.get("media_request", {}),

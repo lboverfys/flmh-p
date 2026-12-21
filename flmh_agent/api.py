@@ -286,6 +286,29 @@ def create_app(settings: Settings | None = None, *, identity_verifier: IdentityV
             return JSONResponse({"error": "bi_sql_failed"}, status_code=502)
         return JSONResponse(result)
 
+    async def text_action(request: Request) -> Response:
+        action = request.path_params["action"]
+        if action not in {"verify", "retry"}:
+            return JSONResponse({"error": "not_found"}, status_code=404)
+        try:
+            attempt = None
+            if action == "retry":
+                attempt = (await _json_body(request)).get("expected_attempt")
+                if type(attempt) is not int or attempt < 0:
+                    raise ValueError("expected_attempt is required")
+            result = await request.app.state.agent.text_action(request.path_params["run_id"], action,
+                                                               expected_attempt=attempt, identity=request.state.identity)
+        except RunNotFoundError as error:
+            return JSONResponse({"error": str(error)}, status_code=404)
+        except RunConflictError as error:
+            return JSONResponse({"error": str(error)}, status_code=409)
+        except ValueError as error:
+            return JSONResponse({"error": str(error)}, status_code=422)
+        except Exception:
+            logger.exception("Text submission reconciliation or retry failed")
+            return JSONResponse({"error": "text_task_action_failed"}, status_code=502)
+        return JSONResponse(result)
+
     async def advance_media(request: Request) -> Response:
         try:
             result = await request.app.state.agent.advance_media(
@@ -357,6 +380,7 @@ def create_app(settings: Settings | None = None, *, identity_verifier: IdentityV
         Route("/v1/agent/runs/{run_id:str}/retry", retry_run, methods=["POST"]),
         Route("/v1/agent/runs/{run_id:str}/revision", revise_run, methods=["POST"]),
         Route("/v1/agent/runs/{run_id:str}/handoff-media", handoff_media_run, methods=["POST"]),
+        Route("/v1/agent/runs/{run_id:str}/text/{action:str}", text_action, methods=["POST"]),
         Route("/v1/agent/runs/{run_id:str}/media/{action:str}", media_action, methods=["POST"]),
         Route("/v1/bi/queries", query_bi, methods=["POST"]),
         Route("/v1/bi/validate", validate_bi_sql, methods=["POST"]),

@@ -119,6 +119,13 @@ class JavaGatewayClient:
     async def get_task(self, task_id: str) -> dict[str, Any]:
         return await self._request("GET", f"/api/v1/content/tasks/{quote(task_id, safe='')}")
 
+    async def verify_task(self, task_id: str) -> dict[str, Any]:
+        return await self._request("POST", f"/api/v1/content/tasks/{quote(task_id, safe='')}/verify")
+
+    async def retry_task(self, task_id: str, fingerprint: str, attempt: int) -> dict[str, Any]:
+        return await self._request("POST", f"/api/v1/content/tasks/{quote(task_id, safe='')}/retry",
+                                   json={"requestFingerprint": fingerprint, "expectedAttempt": attempt})
+
     async def create_media_quote(self, request: Mapping[str, Any]) -> dict[str, Any]:
         payload = {"productId": request["product_id"], "imagePrompt": request["image_prompt"],
                    "videoPrompt": request["video_prompt"], "aspectRatio": request["aspect_ratio"],

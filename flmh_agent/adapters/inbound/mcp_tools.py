@@ -185,6 +185,18 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         """Read the current task state from the content service."""
         return await gateway.get_task(task_id)
 
+    @server.tool(name="content_task_verify")
+    async def content_task_verify(task_id: Annotated[str, Field(min_length=1, max_length=96)]) -> dict[str, Any]:
+        """Reconcile the caller's original text submission without resubmitting it."""
+        return await _content_result(gateway.verify_task(task_id))
+
+    @server.tool(name="content_task_retry")
+    async def content_task_retry(task_id: Annotated[str, Field(min_length=1, max_length=96)],
+                                 fingerprint: Annotated[str, Field(min_length=1, max_length=512)],
+                                 attempt: Annotated[int, Field(ge=0)]) -> dict[str, Any]:
+        """Retry one explicitly rejected text submission for the same task and input."""
+        return await _content_result(gateway.retry_task(task_id, fingerprint, attempt))
+
     @server.tool(name="media_workflow_capabilities")
     async def media_workflow_capabilities() -> dict[str, Any]:
         """List local media workflow capabilities; the current provider is MOCK_ONLY and creates no assets."""

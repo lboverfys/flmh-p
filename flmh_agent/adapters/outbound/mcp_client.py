@@ -17,6 +17,7 @@ from flmh_agent.domain.identity import UserIdentity, current_identity
 REQUIRED_TOOLS = {
     "product_ranking", "product_creator_observations",
     "product_search", "product_history", "product_detail", "content_quote_create", "content_quote_confirm", "content_quote_invalidate", "content_task_submit", "content_task_get",
+    "content_task_verify", "content_task_retry",
 }
 
 
@@ -111,6 +112,12 @@ class McpProductContentAdapter:
 
     async def get_task(self, task_id: str) -> dict[str, Any]:
         return await self._call("content_task_get", {"task_id": task_id})
+
+    async def verify_task(self, task_id: str) -> dict[str, Any]:
+        return await self._call("content_task_verify", {"task_id": task_id})
+
+    async def retry_task(self, task_id: str, fingerprint: str, attempt: int) -> dict[str, Any]:
+        return await self._call("content_task_retry", {"task_id": task_id, "fingerprint": fingerprint, "attempt": attempt})
 
     async def create_media_quote(self, request: dict[str, Any]) -> dict[str, Any]:
         return await self._call("media_production_quote", request)
