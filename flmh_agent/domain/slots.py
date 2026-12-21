@@ -79,7 +79,7 @@ def normalize_slots(values: dict[str, Any] | None = None) -> dict[str, Any]:
         elif name == "region":
             if value is not None and not isinstance(value, str):
                 raise ValueError("region slot must be a string")
-            normalized[name] = canonical_region(value) if value else "ID"
+            normalized[name] = canonical_region(value) if value and value.strip() else None
         elif name == "target_language":
             if value is not None and not isinstance(value, str):
                 raise ValueError("target_language slot must be a string")

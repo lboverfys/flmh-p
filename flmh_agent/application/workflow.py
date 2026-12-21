@@ -53,8 +53,11 @@ def build_workflow(
         overrides = {**prior_overrides, **updates}
         normalized = normalize_slots(overrides)
         request_changed = state.get("last_user_request", state["user_request"]) != state["user_request"]
-        edited = {key for key in updates if key not in prior_overrides or overrides[key] != prior_overrides[key]}
-        keep_plan = bool(previous_plan and not request_changed and edited <= {"budget_max", "budget_currency", "product_max_price", "target_language"})
+        # Preserve query IDs, edges and untouched markets for structured edits.
+        keep_plan = bool(previous_plan and not request_changed and (
+            previous_queries or not {"product", "product_id"}.intersection(updates)
+            or any(previous_plan.get(k) for k in ("product_detail_id", "product_history_id", "product_daily_id"))
+        ))
         media_context = state.get("media_revision_context")
         if media_context:
             plan = AgentPlan.model_validate({
@@ -66,14 +69,11 @@ def build_workflow(
                              queries=[ProductQuery(region=normalized["region"])],
                              create_content=True, content_type="product_media", source="RULES",
                              media_options=state["handoff_options"])
-        elif state.get("market_choice") and previous_plan and not request_changed:
-            plan = AgentPlan.model_validate(previous_plan)
         elif keep_plan:
             plan = AgentPlan.model_validate(previous_plan)
         else:
-            plan = await planner.plan(state["user_request"], overrides)
-        if (plan.queries and not all(query.product_id for query in plan.queries)
-                and "product_id" not in overrides):
+            plan = await planner.plan(state["user_request"], {k: v for k, v in overrides.items() if k != "region" or v})
+        if plan.queries and not all(query.product_id for query in plan.queries):
             supplied_id = explicit_product_id(state["user_request"], overrides)
             if supplied_id:
                 overrides["product_id"] = supplied_id
@@ -82,11 +82,16 @@ def build_workflow(
                     overrides.setdefault("region", regions[0])
                 normalized = normalize_slots(overrides)
         explicit = {key: normalized[key] for key in overrides}
-        plan = _bind_plan_slots(plan, explicit, currency=state.get("budget_currency_override"))
+        plan = _bind_plan_slots(plan, explicit, currency=state.get("budget_currency_override"),
+                                previous_region=state.get("slot_values", {}).get("region"))
         bound_queries = [query.model_dump() for query in plan.queries]
         _validate_plan_content(plan)
         route = execution_route(plan, state["user_request"])
         effective = dict(overrides)
+        if plan.queries and all(query.product_id for query in plan.queries):
+            identifiers = {query.product_id for query in plan.queries}
+            if len(identifiers) == 1:
+                effective.setdefault("product_id", next(iter(identifiers)))
         if plan.queries:
             first_region = next((query.region for query in plan.queries if query.region), None)
             first_keyword = next((query.keyword for query in plan.queries if query.keyword), None)
@@ -106,13 +111,13 @@ def build_workflow(
         price, local_prices = _query_price_limits(bound_queries)
         effective.setdefault("product_max_price", price)
         effective.setdefault("product_currency", find_product_currency(state["user_request"], create_content=plan.create_content))
-        slots, changed = slot_changes(state.get("slot_values"), effective)
+        slots, changed = slot_changes(state.get("slot_values"), normalize_slots(effective))
         if local_prices != previous_local_prices:
             changed.add("product_max_price")
         versions = {name: state.get("slot_versions", {}).get(name, 0) + int(name in changed) for name in SLOT_NAMES}
         invalidated = set(invalidated_conclusions(changed))
         if previous_plan and [ProductQuery.model_validate(q).model_dump() for q in previous_queries] != bound_queries:
-            invalidated.update(("product_results", "selected_product", "content_brief"))
+            invalidated.update(invalidated_conclusions({"product_id"}))
         if state.get("slot_overrides", {}).get("product") != overrides.get("product"):
             invalidated.update(("selected_product", "content_brief"))
         if request_changed:
@@ -159,10 +164,13 @@ def build_workflow(
             "market_decision": state.get("market_decision", {}) if state.get("market_choice") else {},
             "query_failures": {},
             "query_repairs": {},
-            "query_outcomes": {},
+            "query_outcomes": {} if "product_results" in invalidated else {
+                name: code for name, code in state.get("query_outcomes", {}).items()
+                if code in {"SUCCEEDED", "EMPTY"} and name != "knowledge"
+            },
             "read_budget": {},
             "read_incomplete": False,
-            "decision_cache": {},
+            "decision_cache": {} if request_changed or "product_results" in invalidated else state.get("decision_cache", {}),
             "reused_queries": [],
             "knowledge_result": state.get("knowledge_result", {}) if plan.knowledge_query and "knowledge_result" not in invalidated else {},
             "knowledge_cache_key": state.get("knowledge_cache_key", "") if plan.knowledge_query and "knowledge_result" not in invalidated else "",
@@ -179,6 +187,15 @@ def build_workflow(
             result["product_trends"] = {}
             result["product_creators"] = {}
             result["execution_batches"] = []
+            result["product_results_snapshot"] = ""
+            result["data_versions"] = {}
+        direct_id = plan.product_detail_id or plan.product_history_id or plan.product_daily_id
+        if (plan.queries or direct_id) and "region" in explicit and not explicit["region"]:
+            result.update(required_slots=["region"], error="已清空目标市场，请指定新市场后再查询。")
+        elif (direct_id or plan.queries and all(q.product_id for q in plan.queries)) and (
+            "product_id" in explicit and not explicit["product_id"]
+        ):
+            result.update(required_slots=["product_id"], error="已清空原商品编号，请补充要查询的商品编号。")
         for name in ("product_history", "product_detail", "product_daily"):
             if name in invalidated or not getattr(plan, name + "_id"):
                 result[name] = {}
@@ -228,12 +245,27 @@ def build_workflow(
         return {"required_slots": ["product_id"], "error": "指定商品不存在、编号不符或来源缺失，请重新选择商品。",
                 "query_outcomes": {name: "MISSING_BINDING"}, name: {}}
 
+    def direct_qualification(state: AgentState, product: Mapping[str, Any], name: str) -> dict[str, Any] | None:
+        slots = state["slot_values"]
+        if (not state.get("slot_overrides", {}).get("region") and slots.get("product_max_price") is None
+                and not slots.get("product_currency")):
+            return None
+        if not state.get("slot_overrides", {}).get("region"):
+            return {"required_slots": ["region"], "error": "请指定商品市场再核对商品限价。", name: {}}
+        if slots.get("product_max_price") is not None and not slots.get("product_currency"):
+            return {"required_slots": ["product_currency"], "error": "请指定商品单价的币种。", name: {}}
+        if issue := binding_issue(product, slots):
+            return {**missing_product(name), "error": f"{issue}，请重新选择商品。"}
+        return None
+
     async def read_product_history(state: AgentState, budget: ReadBudget) -> dict[str, Any]:
         product = state["plan"]["product_history_id"]
         fetch = tools.get_creator_observations if _creator_count_request(state["user_request"]) else tools.get_product_history
         history = dict(await budget.run(lambda: fetch(product)))
         if (history.get("product") or {}).get("id") != product:
             return missing_product("product_history")
+        if problem := direct_qualification(state, history["product"], "product_history"):
+            return problem
         if not isinstance(history.get("metrics"), list):
             raise ReadFailure("TOOL_RESPONSE_INVALID:history")
         return {"product_history": history, "query_outcomes": {"product_history": "SUCCEEDED" if history["metrics"] else "EMPTY"},
@@ -244,6 +276,8 @@ def build_workflow(
         detail = dict(await budget.run(lambda: tools.get_product_detail(product_id)))
         if (detail.get("product") or {}).get("id") != product_id:
             return missing_product("product_detail")
+        if problem := direct_qualification(state, detail["product"], "product_detail"):
+            return problem
         return {"product_detail": detail, "query_outcomes": {"product_detail": "SUCCEEDED"},
                 "conclusion_dependencies": _dependencies(state, "product_detail")}
 
@@ -252,7 +286,8 @@ def build_workflow(
         versions = await budget.run(tools.product_versions, kind="metadata")
         if type(versions.get("catalog")) is not int or versions["catalog"] < 0:
             raise ReadFailure("TOOL_RESPONSE_INVALID:versions")
-        key = _fingerprint({"dailyProductId": product_id, "catalog": versions["catalog"]})
+        key = _fingerprint({"dailyProductId": product_id, "catalog": versions["catalog"],
+                            "filters": _dependencies(state, "product_daily")["product_daily"]})
         saved = state.get("binding_cache", {})
         if saved.get("key") == key:
             product = saved["product"]
@@ -262,6 +297,8 @@ def build_workflow(
         source = product.get("source")
         if product.get("id") != product_id or not isinstance(source, str) or not source.strip():
             return missing_product("product_daily")
+        if problem := direct_qualification(state, product, "product_daily"):
+            return problem
         cache = {"key": key, "product": product}
         try:
             result = dict(await budget.run(lambda: tools.get_product_daily(product_id, source)))
@@ -326,6 +363,11 @@ def build_workflow(
         budget.validate_graph(queries)
         slots = state["slot_values"]
         product_id = slots.get("product_id")
+        if (product_id and not state.get("slot_overrides", {}).get("region") and not state["plan"]["create_content"]
+                and slots.get("product_max_price") is None and not slots.get("product_currency")
+                and all(q.get("product_id") == product_id for q in queries)):
+            # An ID-only historical read does not implicitly bind the default market.
+            product_id = None
         adaptive = state.get("execution_route", {}).get("mode") == "REACT"
         if adaptive and len(queries) < 2:
             return {"required_slots": ["user_request"], "error": "请明确条件所需的只读查询和命中后的动作。"}
@@ -338,9 +380,14 @@ def build_workflow(
             versions["utcDate"] = datetime.now(timezone.utc).date().isoformat()
         currencies = {} if "product_currency" in state.get("slot_overrides", {}) else regional_currencies(
             state["user_request"], state["plan"]["create_content"])
+        active_region = state.get("slot_overrides", {}).get("region")
+        if product_id and active_region and "product_currency" in state.get("slot_overrides", {}):
+            currencies = regional_currencies(state["user_request"], state["plan"]["create_content"])
+            currencies[slots["region"]] = slots.get("product_currency")
         snapshot = _fingerprint({"queries": queries, "condition": state["user_request"] if adaptive else None,
                                  "product_id": product_id, "versions": versions, "currencies": currencies,
-                                 "region": slots.get("region"), "currency": slots.get("product_currency")})
+                                 "region": slots.get("region"), "currency": slots.get("product_currency"),
+                                 "limit": slots.get("product_max_price")})
         if (not single_read and not adaptive and state.get("product_results") and state.get("product_results_snapshot") == snapshot
                 and not state.get("query_failures")):
             return {
@@ -357,7 +404,8 @@ def build_workflow(
             if not state.get("slot_overrides", {}).get("region"):
                 return {"required_slots": ["region"], "error": "请补充点选商品的目标市场后再查询。"}
             key = _fingerprint({"product": product_id, "region": slots["region"], "catalog": versions["catalog"],
-                                "limit": slots.get("product_max_price"), "currency": slots.get("product_currency")})
+                                "limit": slots.get("product_max_price"), "currency": slots.get("product_currency"),
+                                "filters": [q for q in queries if q.get("region") == slots["region"] and q.get("tool_kind") == "product_search"]})
             saved = state.get("binding_cache", {})
             if key == saved.get("key"):
                 bound = saved["product"]
@@ -400,7 +448,7 @@ def build_workflow(
         raw_results, cache, reused, failures = await _layered_search(
             queries, tools, {} if single_read else state.get("query_cache", {}), budget=budget, repairs=repairs, statuses=statuses,
             batches_out=batches, bound=bound, decide=decide if adaptive else None, selection={"currency": slots.get("product_currency"),
-                "currencies": currencies, "versions": versions,
+                "currencies": currencies, "versions": versions, "binding": binding_cache.get("key"),
                 "days": next((q["trend_days"] for q in queries if q.get("trend_days")), 30)})
         catalog_results: list[dict[str, Any]] = []
         trends: dict[str, Any] = {}
@@ -451,6 +499,10 @@ def build_workflow(
 
     async def select_product(state: AgentState) -> dict[str, Any]:
         product_id = state["slot_values"].get("product_id")
+        if not state["product_results"] and not state["plan"]["create_content"] and all(
+            q.get("product_id") for q in state["plan"]["queries"]
+        ):
+            return {"selected_product": {}, "decision_facts": {}}
         if not product_id:
             decision = state.get("market_decision") or market_decision(state["product_results"], state["user_request"])
             result = {"market_decision": decision, "selected_product": {}, "decision_facts": {}}
@@ -480,7 +532,7 @@ def build_workflow(
     def content_language(state: AgentState) -> str:
         explicit_lang = state.get("slot_values", {}).get("target_language") or state["plan"].get("target_language")
         return explicit_lang or default_language_for_region(
-            selected_query_region(state),
+            state.get("slot_overrides", {}).get("region") or selected_query_region(state),
             settings.agent_region_language_map_json if settings else None,
             settings.agent_default_language if settings else "en-US",
         )
@@ -844,9 +896,21 @@ def build_workflow(
     graph.add_node("read_media_status", read_media_status)
     graph.add_node("summarize", summarize)
     graph.add_edge(START, "plan_request")
-    graph.add_conditional_edges("plan_request", lambda state: "daily" if state["plan"].get("product_daily_id") else "detail" if state["plan"].get("product_detail_id") else "history" if state["plan"].get("product_history_id") else "bi" if state["plan"].get("analysis_question") else "products" if state["plan"]["queries"] else "knowledge", {
-        "daily": "read_product_daily", "detail": "read_product_detail", "history": "read_product_history", "bi": "run_bi_query", "products": "search_products", "knowledge": "retrieve_knowledge",
-    })
+
+    def after_plan(state: AgentState) -> str:
+        if state.get("required_slots"):
+            return "summarize"
+        for kind in ("daily", "detail", "history"):
+            if state["plan"].get(f"product_{kind}_id"):
+                return f"read_product_{kind}"
+        if state["plan"].get("analysis_question"):
+            return "run_bi_query"
+        return "search_products" if state["plan"]["queries"] else "retrieve_knowledge"
+
+    graph.add_conditional_edges("plan_request", after_plan, [
+        "summarize", "read_product_daily", "read_product_detail", "read_product_history",
+        "run_bi_query", "search_products", "retrieve_knowledge",
+    ])
     graph.add_edge("retrieve_knowledge", "summarize")
     graph.add_edge("run_bi_query", "summarize")
     graph.add_edge("read_product_history", "summarize")
@@ -996,6 +1060,8 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
     def cache_key(query: Mapping[str, Any], **arguments: Any) -> str:
         revision = {key: value for key, value in versions.items()
                     if key != "ranking" or query.get("tool_kind") == "product_ranking"}
+        if arguments.get("bound"):
+            arguments["binding"] = (selection or {}).get("binding")
         return _fingerprint({"query": query, "parameters": arguments, "versions": revision,
                              "upstream": {dep: (completed_keys[dep], completed[dep]) for dep in query.get("depends_on", [])}})
 
@@ -1167,19 +1233,25 @@ def _creator_count_request(text: str) -> bool:
     return any(term in text for term in CREATOR_COUNT_TERMS)
 
 
-def _bind_plan_slots(plan: AgentPlan, explicit: dict[str, Any], *, currency: str | None) -> AgentPlan:
+def _bind_plan_slots(plan: AgentPlan, explicit: dict[str, Any], *, currency: str | None,
+                     previous_region: str | None = None) -> AgentPlan:
+    markets = list(dict.fromkeys(q.region for q in plan.queries if q.region))
+    market = explicit.get("region")
+    # A selection targets its own branch. Moving that branch keeps other markets and their local caps intact.
+    moved = previous_region if previous_region in markets else next(iter(markets), None)
     fields = {field: explicit[slot] for slot, field in (
-        ("region", "region"), ("product", "keyword"), ("product_max_price", "max_price")) if slot in explicit}
-    if len({q.region for q in plan.queries if q.region}) > 1:
-        fields.pop("region", None)
+        ("product", "keyword"), ("product_max_price", "max_price")) if slot in explicit}
     queries = []
     for query in plan.queries:
-        if query.tool_kind in {"product_trend", "product_creators"}:
-            overrides = {key: value for key, value in fields.items() if key == "region"}
-        elif query.ranking_limit is None:
-            overrides = fields
-        else:
-            overrides = {key: value for key, value in fields.items() if key == "region"}
+        region = query.region
+        if market and (len(markets) <= 1 or market not in markets and region == moved):
+            region = market
+        overrides = {"region": region}
+        if not market or not region or market == region or not explicit.get("product_id"):
+            if query.tool_kind == "product_search":
+                overrides.update(fields)
+            elif query.product_id and explicit.get("product_id"):
+                overrides["product_id"] = explicit["product_id"]
         queries.append({**query.model_dump(), **overrides})
     return AgentPlan.model_validate({
         **plan.model_dump(),

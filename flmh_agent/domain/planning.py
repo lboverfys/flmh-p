@@ -61,7 +61,7 @@ class RuleBasedPlanner:
         normalized = normalize_slots(dict(slots))
         ranking = re.fullmatch(r"(?:请|请帮我)?(?:查询|查看|查|看)?\s*(" + "|".join(REGION_ALIASES) + r"|[A-Z]{2})\s*(?:地区)?商品榜单(?:前\s*(\d{1,3})\s*(?:名|个|件)?)?[。？?]?", text)
         if ranking:
-            region = normalized["region"] if "region" in slots else canonical_region(ranking[1])
+            region = normalized["region"] if slots.get("region") else canonical_region(ranking[1])
             return AgentPlan(summary="按地区读取已发布榜单索引。", queries=[ProductQuery(region=region, ranking_limit=int(ranking[2] or 20))],
                              create_content=False, content_type="", source="RULES")
         folded = text.casefold()
@@ -109,7 +109,7 @@ class RuleBasedPlanner:
                 analysis_question=text,
                 source="RULES",
             )
-        fallback_region = normalized["region"] if "region" in slots else self.default_region
+        fallback_region = normalized["region"] if slots.get("region") else self.default_region
         regions = markets if len(markets) > 1 else [fallback_region] if "region" in slots else markets or [fallback_region]
         if len(regions) > self.max_queries:
             raise ValueError(f"at most {self.max_queries} independent region queries are allowed")
@@ -309,6 +309,23 @@ def cost_language_revision(text: str, create_content: bool) -> dict[str, object]
     if "product_max_price" in updates and (unit := find_product_currency(text, create_content=create_content)):
         result["product_currency"] = unit
     return result
+
+
+def revision_fields(text: str, create_content: bool) -> dict[str, object]:
+    """Accept field-only clauses; leave new free-form requests to the planner."""
+    fields = cost_language_revision(text, create_content)
+    if fields:
+        return fields
+    for part in re.split(r"[，,；;。\n]", without_media_fields(text)):
+        if not part.strip():
+            continue
+        clause = cost_language_revision(part, create_content)
+        if not clause:
+            clause = explicit_revision_slots(part)
+            if not {"product_id", "region", "target_language"}.intersection(clause):
+                return {}
+        fields.update(clause)
+    return fields
 
 
 def creative_requirements(text: str, language: str) -> str:

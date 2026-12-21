@@ -19,7 +19,7 @@ from flmh_agent.domain.content import ContentBusinessError, approved_draft_diges
 from flmh_agent.domain.market import choose_market_product
 from flmh_agent.domain.models import AgentInput, AgentState, ConfirmationInput, MediaHandoff, RevisionInput
 from flmh_agent.domain.media_production import MEDIA_TERMINAL_STATUSES, MediaProductionRequest, explicit_media_options, media_status
-from flmh_agent.domain.planning import cost_language_revision, explicit_revision_slots, find_budget_currency
+from flmh_agent.domain.planning import explicit_revision_slots, find_budget_currency, revision_fields
 from flmh_agent.domain.slots import default_language_for_region, normalize_slots, slot_patch
 from flmh_agent.domain.identity import UserIdentity, bind_identity, current_identity, run_resource_key
 from flmh_agent.domain.sessions import SessionCursor, SessionNotFoundError, SessionRecord, session_title
@@ -262,14 +262,17 @@ class AgentApplication:
                 raise RunConflictError("revision changed; reload the current run before editing")
             values = upgrade_slot_checkpoint(previous.values)
             media = values.get("media_run")
-            if values.get("content_task") or values.get("confirmed_quote") and not media:
+            if values.get("content_task") or values.get("task_status") or (not media and (
+                values.get("confirmed_quote") or values.get("confirmation", {}).get("confirmed") is True
+                or set(previous.next).intersection({"confirm_quote", "submit_content_task", "submit_media_run"})
+            )):
                 raise RunConflictError("confirmed production cannot be rewritten; create a new run")
             media_updates = revision.media_updates.model_dump(exclude_none=True)
             if media_updates and values.get("plan", {}).get("content_type") != "product_media":
                 raise ValueError("media_updates require an existing product_media plan")
             text = revision.user_request or ""
             plan = values.get("plan", {})
-            parsed = cost_language_revision(text, plan["create_content"]) if text and plan else {}
+            parsed = revision_fields(text, plan["create_content"]) if text and plan else {}
             rerun = bool(re.fullmatch(r"(?:请)?(?:重跑|重试)(?:失败的?)?(?:图片|视频|媒体|任务|节点|子图|流程)?[。！!]?", text))
             contextual_media_edit = bool(plan.get("content_type") == "product_media" and (
                 media or values.get("media_origin_run") or media_updates or revision.slot_updates or parsed or rerun
@@ -284,20 +287,40 @@ class AgentApplication:
                     raise ValueError("media revision requires explicit product, region, price, budget or media fields; arbitrary text is not a video prompt")
             user_request = values["user_request"] if parsed or contextual_media_edit else text or values["user_request"]
             supplied = {**parsed, **revision.slot_updates}
-            updates = slot_patch(values.get("slot_values", {}), supplied)
+            current_slots = values.get("slot_values", {})
+            updates = slot_patch(current_slots, supplied)
+            if supplied.get("region") and not values.get("slot_overrides", {}).get("region") and (
+                updates.get("product_id") or current_slots.get("product_id") or "region" in values.get("required_slots", [])
+            ):
+                # An inferred default does not qualify as a confirmed market for an explicit ID.
+                updates["region"] = normalize_slots(supplied)["region"]
+            if ("product_max_price" in supplied and supplied["product_max_price"] is None
+                    and not current_slots.get("product_id") and any(
+                        query.get("max_price") is not None for query in plan.get("queries", [])
+                    )):
+                # A mixed per-market cap is displayed as null. An explicit clear must remove those caps.
+                updates["product_max_price"] = None
+            binding_changed = bool({"product_id", "region", "product"}.intersection(updates))
+            if values.get("source_task_id") and (binding_changed or user_request != values["user_request"]):
+                raise RunConflictError("转交运行必须沿用原成稿与商品，换品或更改市场需要重新选品并生成成稿")
             previous_options = {key: value for key, value in (plan.get("media_options") or {}).items() if value is not None}
             current_media = {**(values.get("media_request") or {}), **previous_options}
             media_updates = {key: value for key, value in media_updates.items() if value != current_media.get(key)}
             choice = values.get("market_choice", {})
             decision = values.get("market_decision", {})
             if updates.get("product_id") and decision and user_request == values["user_request"]:
-                choice = choose_market_product(decision, updates["product_id"], normalize_slots(updates)["region"] if updates.get("region") else None)
+                if "region" in supplied and not supplied["region"]:
+                    raise ValueError("选定商品时请同时提供市场")
+                choice = choose_market_product(decision, updates["product_id"], normalize_slots(supplied)["region"] if supplied.get("region") else None)
                 updates["region"] = choice["region"]
-                updates.setdefault("product_currency", choice["facts"]["currency"])
-                if choice["query"].get("max_price") is not None:
-                    updates.setdefault("product_max_price", choice["query"]["max_price"])
-            elif user_request != values["user_request"] or "product_id" in updates or "product" in updates:
+                if "product_currency" not in supplied:
+                    updates["product_currency"] = choice["facts"]["currency"]
+                if "product_max_price" not in supplied:
+                    updates["product_max_price"] = choice["query"].get("max_price")
+            elif user_request != values["user_request"] or binding_changed:
                 choice = {}
+            if "product" in updates and current_slots.get("product_id") and "product_id" not in updates:
+                raise ValueError("更换搜索词时请清空原商品编号，或同时选择新编号")
             overrides = {**values.get("slot_overrides", {}), **updates}
             currency = values.get("budget_currency_override") if user_request == values["user_request"] else None
             if "budget_currency" in updates:
@@ -339,6 +362,8 @@ class AgentApplication:
                                 video_prompt=source["videoPrompt"], aspect_ratio=source["aspectRatio"],
                                 duration_seconds=source["durationSeconds"], budget_max=plan["budget_max"],
                             ).model_dump(mode="json")
+                    if binding_changed:
+                        previous_options = {k: v for k, v in previous_options.items() if k in {"aspect_ratio", "duration_seconds"}}
                     media_updates = {**previous_options, **media_updates}
                     if "target_language" in updates:
                         # Rebuild generated prompts using the new brief. Keep only explicit media choices.

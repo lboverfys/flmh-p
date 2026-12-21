@@ -101,5 +101,6 @@ def choose_market_product(decision: Mapping[str, Any], product_id: str, region: 
 
 def same_choice(choice: Mapping[str, Any], product: Mapping[str, Any]) -> bool:
     return all(choice["facts"].get(key) == product.get(key) for key in (
-        "id", "region", "category", "title", "currency", "price", "source", "offShelf",
+        "id", "region", "category", "title", "currency", "price", "source", "sourceRef", "offShelf",
+        "factVersion", "categoryVersion", "snapshotCutoff", "scoreVersion",
     ))
