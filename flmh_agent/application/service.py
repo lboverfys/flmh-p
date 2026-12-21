@@ -486,8 +486,10 @@ class AgentApplication:
                 if current["status"] in MEDIA_TERMINAL_STATUSES:
                     return await self._save_media_status(run_id, tools, current)
                 if verify:
-                    if current["status"] != "SUBMISSION_UNKNOWN":
-                        raise RunConflictError("only an unknown submission can be verified")
+                    storage_only = any(node.get("status") in {"GENERATED", "VIDEO_GENERATED"}
+                                       for node in current.get("nodes", []))
+                    if current["status"] != "SUBMISSION_UNKNOWN" and not storage_only:
+                        raise RunConflictError("only an unknown submission or an unstored result can be verified")
                     result = await tools.verify_media_run(media["runId"])
                 else:
                     if current["status"] == "SUBMISSION_UNKNOWN":
@@ -856,6 +858,12 @@ def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
         first = interrupts[0]
         action = getattr(first, "value", first)
     values = upgrade_slot_checkpoint({key: value for key, value in result.items() if key != "__interrupt__"})
+    current = values.get("media_status") or values.get("task_status") or values.get("media_run") or values.get("content_task") or {}
+    quote = {} if values.get("required_slots") else dict(values.get("quote") or {})
+    confirmed = values.get("confirmed_quote") or {}
+    if (quote.get("quoteId") and confirmed.get("confirmed") is True and confirmed.get("status") in {"CONFIRMED", "CONSUMED"}
+            and confirmed.get("quoteId") == quote["quoteId"]):
+        quote["status"] = "CONSUMED" if current.get("quoteId") == quote["quoteId"] else confirmed["status"]
     pending_confirmation = bool(not values.get("required_slots") and values.get("budget_ok")
                                 and (action or values.get("confirmation_request") and not values.get("confirmation")))
     plan = values.get("plan") or {}
@@ -873,7 +881,8 @@ def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
                    or values.get("task_status", {}).get("status") in {"SUBMISSION_UNKNOWN", "VERIFYING_CONTENT"}
                    else "content_blocked" if values.get("task_status", {}).get("status") == "CONTENT_BLOCKED"
                    else "retryable" if _can_retry_task(values.get("task_status", {}))
-                   else "failed" if values.get("task_status", {}).get("status") == "FAILED"
+                   else "failed" if current.get("status") == "FAILED"
+                   else "cancelled" if current.get("status") == "CANCELLED" or quote.get("status") == "CANCELLED"
                    else "processing" if values.get("media_run") and values.get("media_status", {}).get("status") not in MEDIA_TERMINAL_STATUSES
                    else "processing" if values.get("content_task") and values.get("task_status", {}).get("status") not in {"SUCCEEDED", "FAILED", "CANCELLED"}
                    else "completed"),
@@ -905,7 +914,7 @@ def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
         "marketDecision": values.get("market_decision", {}),
         "marketChoice": values.get("market_choice", {}).get("productId"),
         "dataVersions": values.get("data_versions", {}),
-        "quote": {} if values.get("required_slots") else values.get("quote", {}),
+        "quote": quote,
         "businessCode": values.get("business_code") or None,
         "contentTask": values.get("content_task", {}),
         "taskStatus": values.get("task_status", {}),
@@ -1019,6 +1028,9 @@ def _snapshot_response(run_id: str, snapshot: Any) -> dict[str, Any]:
     if snapshot.next:
         interrupted = "request_confirmation" in snapshot.next
         response["status"] = "awaiting_confirmation" if interrupted else "retryable"
+        response["recoveryPending"] = not interrupted
+        if not interrupted:
+            response.update(taskRetryable=False, handoffAllowed=False)
         response["confirmationRequest"] = snapshot.values.get("confirmation_request") if interrupted else None
         if interrupted and not _valid_pending_quote(snapshot.values, run_id):
             response.update(status="needs_input", requiredSlots=["quote"], quote={}, confirmationRequest=None,

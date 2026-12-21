@@ -282,7 +282,7 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
 
     @server.tool(name="media_production_verify")
     async def media_production_verify(run_id: Annotated[str, Field(min_length=1, max_length=96)]) -> dict[str, Any]:
-        """Verify an unknown media submission using provider evidence; never submits another paid request."""
+        """Verify an existing submission or resume storage without submitting a new generation request."""
         return await gateway.verify_media_run(run_id)
 
     @server.tool(name="media_workflow_start")
