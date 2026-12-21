@@ -112,7 +112,8 @@ def build_content_request(
     target_language: str | None = None,
 ) -> ContentBrief:
     title = str(product.get("title") or product["id"])
-    body = f"商品：{title}\n用户需求：{user_request.strip()}"
+    body = (f"商品：{title}\n商品编号：{product['id']}\n目标市场：{product['region']}\n"
+            f"用户需求：{user_request.strip()}")
     if target_language:
         body += f"\n目标语种：{target_language}"
     return ContentBrief(

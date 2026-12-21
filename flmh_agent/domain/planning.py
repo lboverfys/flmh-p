@@ -14,6 +14,8 @@ from .regions import REGION_ALIASES, REGION_NAME as _REGION_NAME, canonical_regi
 _REGION_GROUP = re.compile(_REGION_NAME + r"(?:\s*(?:和|与|及|以及|、)\s*" + _REGION_NAME + ")*")
 CONTENT_TERMS = ("文案", "口播", "脚本", "内容", "视频", "图片")
 BI_TERMS = ("销量", "销售额", "gmv", "增长", "排名", "top", "趋势", "机会分", "风险分", "排行榜", "类目统计", "数据分析")
+_LABELED_ID = re.compile(r"(?:(?:商品|产品)\s*(?:ID|编号|标识)|product\s*ID(?![A-Za-z]))\s*[:：=]?\s*"
+                         r"([A-Za-z0-9][A-Za-z0-9_.:-]{0,95})(?![A-Za-z0-9_.:-])", re.I)
 CREATOR_COUNT_TERMS = ("关联达人数", "关联达人数量")
 CREATOR_QUERY_TERMS = ("带货达人", "关联达人", "达人列表", "推荐达人", "达人")
 TREND_QUERY_TERMS = ("走势", "趋势图")
@@ -214,7 +216,7 @@ def explicit_product_id(text: str, slots: Mapping[str, object]) -> str | None:
         return normalize_slots(dict(slots))["product_id"]
     if "product" in slots:
         return None
-    labeled = re.findall(r"(?:商品\s*(?:ID|编号|标识)|product\s*ID)\s*[:：=]?\s*([A-Za-z0-9][A-Za-z0-9_.:-]{0,95})(?![A-Za-z0-9_.:-])", text, re.IGNORECASE)
+    labeled = _LABELED_ID.findall(text)
     if labeled:
         unique = list(dict.fromkeys(labeled))
         return unique[0] if len(unique) == 1 else None
@@ -302,7 +304,7 @@ def money_revision_slots(text: str, create_content: bool) -> dict[str, float]:
 def find_target_language(text: str) -> str | None:
     if not text:
         return None
-    text = re.sub(r"(?:商品|产品|product)\s*(?:ID|编号|标识)\s*[:：=]?\s*[A-Za-z0-9_.:-]+", " ", text, flags=re.I)
+    text = _LABELED_ID.sub(" ", text)
     for phrase, code in _LANGUAGE_ALIASES:
         if phrase in text:
             return code
@@ -362,9 +364,16 @@ def revision_fields(text: str, create_content: bool) -> dict[str, object]:
     return fields
 
 
-def creative_requirements(text: str, language: str) -> str:
-    # Payment caps are not copy instructions. Avoid feeding a superseded language into a new brief.
+def creative_requirements(text: str, language: str, binding: Mapping[str, object]) -> str:
+    # The verified brief carries the current identity. Old search instructions must not rebind it.
     text = _BUDGET.sub("", _PRICE.sub("", text))
+    if binding.get("product_id"):
+        text = _LABELED_ID.sub("已选商品", text)
+        markets = request_regions(text)
+        if binding.get("region") and len(markets) == 1 and markets[0] != binding["region"]:
+            field = r"((?:目标)?(?:地区|市场|国家)" + _CHANGE + ")" + _REGION_NAME
+            text = re.sub(field, lambda m: m[1] + str(binding["region"]), text)
+            text = re.sub(_REGION_NAME + r"(?=市场|地区)", lambda _: str(binding["region"]), text)
     return language_directives(text, language).strip(" ，,；;。")
 
 

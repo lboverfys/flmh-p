@@ -334,10 +334,6 @@ class AgentApplication:
                     raise ValueError("选定商品时请同时提供市场")
                 choice = choose_market_product(decision, updates["product_id"], normalize_slots(supplied)["region"] if supplied.get("region") else None)
                 updates["region"] = choice["region"]
-                if "product_currency" not in supplied:
-                    updates["product_currency"] = choice["facts"]["currency"]
-                if "product_max_price" not in supplied:
-                    updates["product_max_price"] = choice["query"].get("max_price")
             elif user_request != values["user_request"] or binding_changed:
                 choice = {}
             if "product" in updates and current_slots.get("product_id") and "product_id" not in updates:
