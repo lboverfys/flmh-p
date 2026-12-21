@@ -12,6 +12,7 @@ from flmh_agent.config import Settings
 from flmh_agent.adapters.inbound.identity import IdentityMiddleware
 from flmh_agent.adapters.outbound.identity import JavaIdentityVerifier
 from flmh_agent.domain.content import ContentBusinessError
+from flmh_agent.domain.models import CandidateFilter
 from flmh_agent.domain.identity import AuthenticationError, bind_identity, current_identity
 from flmh_agent.ports.identity import IdentityVerifierPort
 
@@ -70,6 +71,12 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
     async def product_versions() -> dict[str, Any]:
         """Read committed product and published ranking revisions for bounded query reuse."""
         return await gateway.product_versions()
+
+    @server.tool(name="product_candidates")
+    async def product_candidates(filters: Annotated[list[CandidateFilter], Field(min_length=1, max_length=6)],
+                                 days: Annotated[int, Field(strict=True, ge=1, le=90)]) -> dict[str, Any]:
+        """Read a bounded candidate set and evidence for complete UTC days in one snapshot."""
+        return await gateway.product_candidates([item.model_dump() for item in filters], days)
 
     @server.tool(name="product_search")
     async def product_search(

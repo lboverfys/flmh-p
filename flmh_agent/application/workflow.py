@@ -17,9 +17,10 @@ from flmh_agent.config import Settings
 from flmh_agent.domain.content import RULE_VERSION, ContentBusinessError, bind_brief, build_content_request, fact_reference, traceable
 from flmh_agent.domain.media_production import MediaOptions, MediaProductionRequest, media_status, summarize_media
 from flmh_agent.domain.models import AgentPlan, AgentState, ContentBrief, ProductQuery
-from flmh_agent.domain.planning import CREATOR_COUNT_TERMS, find_product_currency
+from flmh_agent.domain.planning import CREATOR_COUNT_TERMS, find_product_currency, regional_currencies
 from flmh_agent.domain.product_trend import compare_product_snapshots
-from flmh_agent.domain.selection import binding_issue
+from flmh_agent.domain.selection import binding_issue, search_term
+from flmh_agent.domain.market import candidate_group, market_decision, same_choice
 from flmh_agent.domain.slots import (
     INVALIDATION_ORDER, SLOT_NAMES, SLOT_DEPENDENCIES,
     default_language_for_region, invalidated_conclusions, normalize_slots, slot_changes,
@@ -62,6 +63,8 @@ def build_workflow(
                              queries=[ProductQuery(region=normalized["region"])],
                              create_content=True, content_type="product_media", source="RULES",
                              media_options=state["handoff_options"])
+        elif state.get("market_choice") and previous_plan and not request_changed:
+            plan = AgentPlan.model_validate(previous_plan)
         elif keep_plan:
             plan = AgentPlan.model_validate(previous_plan)
         else:
@@ -138,6 +141,7 @@ def build_workflow(
             "required_slots": [],
             "business_code": "",
             "decision_facts": {},
+            "market_decision": state.get("market_decision", {}) if state.get("market_choice") else {},
             "query_failures": {},
             "reused_queries": [],
             "knowledge_result": state.get("knowledge_result", {}) if plan.knowledge_query else {},
@@ -223,9 +227,11 @@ def build_workflow(
         versions = dict(await tools.product_versions())
         if any(type(versions.get(key)) is not int or versions[key] < 0 for key in ("catalog", "ranking")):
             raise ValueError("invalid product revision metadata")
-        if any(q.get("tool_kind") == "product_trend" for q in queries):
+        if any(q.get("tool_kind") in {"product_trend", "product_search"} for q in queries):
             versions["utcDate"] = datetime.now(timezone.utc).date().isoformat()
-        snapshot = _fingerprint({"queries": queries, "product_id": product_id, "versions": versions,
+        currencies = {} if "product_currency" in state.get("slot_overrides", {}) else regional_currencies(
+            state["user_request"], state["plan"]["create_content"])
+        snapshot = _fingerprint({"queries": queries, "product_id": product_id, "versions": versions, "currencies": currencies,
                                  "region": slots.get("region"), "currency": slots.get("product_currency")})
         if state.get("product_results") and state.get("product_results_snapshot") == snapshot:
             return {
@@ -243,13 +249,20 @@ def build_workflow(
             if limit is not None and not slots.get("product_currency"):
                 return {"required_slots": ["product_currency"], "error": "请明确商品单价上限的币种，尚未报价。"}
             issue = binding_issue(bound, {**slots, "product_max_price": limit})
+            categories = {q["category"] for q in queries if q.get("region") == slots["region"] and q.get("category")}
+            if not issue and categories and bound.get("category") not in categories:
+                issue = "商品与指定类目不符"
+            if not issue and state.get("market_choice") and not same_choice(state["market_choice"], bound):
+                issue = "商品名称、类目或价格等选品依据已变更，请清空编号并刷新候选"
             if issue:
                 return {"selected_product": {}, "product_results": [], "product_results_snapshot": "",
                         "required_slots": ["product_id"], "error": f"{issue}，请重新选择商品。尚未报价。"}
         batches: list[list[str]] = []
         raw_results, cache, reused, failures = await _layered_search(
             queries, tools, state.get("query_cache", {}) if versions == state.get("data_versions") else {},
-            batches_out=batches, bound=bound)
+            batches_out=batches, bound=bound, selection={"currency": slots.get("product_currency"),
+                "currencies": currencies, "versions": versions,
+                "days": next((q["trend_days"] for q in queries if q.get("trend_days")), 30)})
         catalog_results: list[dict[str, Any]] = []
         trends: dict[str, Any] = {}
         creators: dict[str, Any] = {}
@@ -270,7 +283,21 @@ def build_workflow(
             "product_trends": dict(_dependencies(state, "product_trends")["product_trends"]),
             "product_creators": dict(_dependencies(state, "product_creators")["product_creators"]),
         }
+        decision = market_decision(catalog_results, state["user_request"]) if not product_id else state.get("market_decision", {})
+        if not product_id and not failures and not decision and any(q.get("tool_kind") == "product_search" for q in queries):
+            if state["plan"]["create_content"] or len({q.get("region") for q in queries}) > 1:
+                return {"product_results": catalog_results, "product_results_snapshot": "", "market_decision": {},
+                        "data_versions": versions, "execution_batches": batches, "query_cache": cache,
+                        "required_slots": ["product"], "error": "请先补充商品关键词、规格或明确的商品编号。尚未报价。"}
+        if decision and not product_id and failures and all(reason in {"PRODUCT_BINDING_SOURCE_EMPTY", "PRODUCT_BINDING_AMBIGUOUS",
+                "CATEGORY_BINDING_SOURCE_EMPTY", "CATEGORY_BINDING_CATEGORY_MISSING", "CATEGORY_BINDING_AMBIGUOUS",
+                "DEPENDENCY_FAILED"} for reason in failures.values()):
+            return {"product_results": catalog_results, "product_results_snapshot": "", "market_decision": decision,
+                    "data_versions": versions, "query_cache": cache, "execution_batches": batches,
+                    "product_trends": trends, "product_creators": creators, "reused_queries": reused,
+                    "required_slots": ["product_id"], "error": decision["reason"] + " 请选定商品后继续关联查询。"}
         return {"product_results": catalog_results, "product_results_snapshot": "" if failures else snapshot,
+                "market_decision": decision,
                 "data_versions": versions,
                 "execution_batches": batches, "product_trends": trends, "product_creators": creators,
                 **({"selected_product": {}} if catalog_results != state.get("product_results") else {}),
@@ -280,36 +307,24 @@ def build_workflow(
 
     async def select_product(state: AgentState) -> dict[str, Any]:
         product_id = state["slot_values"].get("product_id")
+        if not product_id:
+            decision = state.get("market_decision") or market_decision(state["product_results"], state["user_request"])
+            result = {"market_decision": decision, "selected_product": {}, "decision_facts": {}}
+            if decision.get("action") == "CLARIFY" or state["plan"]["create_content"]:
+                missing = decision.get("missing") or ["product_id"]
+                result["required_slots"] = list(dict.fromkeys(
+                    key if key in SLOT_NAMES else "product" if key == "category" else "product_id" for key in missing))
+                result["error"] = decision.get("reason", "") + " 请先选定合格商品，尚未报价。"
+            return result
         selected = next((product for result in state["product_results"] for product in _extract_products(result)
-                         if not product_id or product.get("id") == product_id), None)
-        if product_id:
-            issue = binding_issue(selected, state["slot_values"])
-            if issue:
-                return {"required_slots": ["product_id"], "error": f"{issue}，请重新选择商品。尚未报价。"}
-        if selected is None:
-            if not state["plan"]["create_content"] and (state.get("product_trends") or state.get("product_creators")):
-                return {}
-            return {"error": "未找到符合条件的商品，未创建内容任务。"}
-        if not product_id and state["plan"]["create_content"] and len({
-            q["region"] for q in state["plan"]["queries"] if q.get("region")
-        }) > 1:
-            return {"required_slots": ["product_id", "region"], "error": "请选定目标市场的具体商品后再报价。"}
-
-        if not selected.get("id"):
-            return {"error": "商品服务返回记录缺少 ID；未创建内容任务。"}
-        if not traceable(selected) and selected.get("metricVersion") is not None:
-            detail = (await tools.get_product_detail(selected["id"])).get("product") or {}
-            if (detail.get("id") != selected["id"] or detail.get("region") != selected.get("region")
-                    or detail.get("factVersion") != selected["metricVersion"]
-                    or selected.get("buildId") and detail.get("buildId") != selected["buildId"]):
-                return {"required_slots": ["product_id"], "error": "榜单与当前商品事实不一致，请核对后重新选择。"}
-            selected = detail
+                         if product.get("id") == product_id), None)
+        issue = binding_issue(selected, state["slot_values"])
+        if issue:
+            return {"required_slots": ["product_id"], "error": f"{issue}，请重新选择商品。尚未报价。"}
         facts = fact_reference(selected)
         if state["plan"]["create_content"]:
-            issue = binding_issue(selected, {**state["slot_values"], "product_id": selected["id"],
-                                             "region": selected.get("region") if not product_id else state["slot_values"]["region"]})
-            if issue or not traceable(facts):
-                return {"required_slots": ["product_id"], "error": (issue or "商品事实版本不完整") + "，请刷新后重新选择。"}
+            if not traceable(facts):
+                return {"required_slots": ["product_id"], "error": "商品事实版本不完整，请刷新后重新选择。"}
         result: dict[str, Any] = {"selected_product": selected, "decision_facts": facts,
                                   "conclusion_dependencies": _dependencies(state, "selected_product")}
         if state["plan"]["create_content"] and (
@@ -598,6 +613,8 @@ def build_workflow(
             chunks = state.get("knowledge_result", {}).get("chunks", [])
             return {"summary": "\n".join(f"[{item['id']}] {item['text']}\n来源：{item.get('sourceRef', '')}" for item in chunks)
                     or "知识库没有返回可引用资料；未编造答案。"}
+        if state.get("market_decision") and not state.get("selected_product"):
+            return {"summary": state["market_decision"]["reason"]}
         products = [product for result in state.get("product_results", []) for product in _extract_products(result)]
         parts = [
             f"规划来源：{plan['source']}。",
@@ -753,9 +770,46 @@ def _validate_media_revision_quote(quote: Mapping[str, Any], origin: Mapping[str
             raise ValueError("media revision cannot reuse an unsuccessful or changed image input")
 
 
+def _catalog_arguments(query: dict[str, Any], completed: Mapping[str, dict[str, Any]]) -> dict[str, Any]:
+    kind = query.get("tool_kind") or ("product_ranking" if query.get("ranking_limit") is not None else "product_search")
+    arguments = {key: query[key] for key in ("keyword", "category", "region", "max_price", "ranking_limit")
+                 if query.get(key) is not None}
+    source_query = query.get("category_from_query")
+    if source_query is not None:
+        products = _extract_products(completed[source_query])
+        if not products:
+            raise ValueError("CATEGORY_BINDING_SOURCE_EMPTY")
+        if any(not isinstance(product.get("category"), str) or not product["category"].strip() for product in products):
+            raise ValueError("CATEGORY_BINDING_CATEGORY_MISSING")
+        categories = {product["category"] for product in products}
+        if len(categories) != 1:
+            raise ValueError("CATEGORY_BINDING_AMBIGUOUS")
+        arguments["category"] = categories.pop()
+    try:
+        return ProductQuery.model_validate({**arguments, "tool_kind": kind}).model_dump(
+            include={"tool_kind", "region", "keyword", "category", "max_price", "ranking_limit"}, exclude_none=True)
+    except ValidationError as error:
+        if source_query is not None:
+            raise ValueError("CATEGORY_BINDING_CATEGORY_INVALID") from error
+        raise
+
+
+async def _candidate_batch(tools: ProductContentPort, queries: list[dict[str, Any]],
+                           selection: Mapping[str, Any]) -> dict[str, Any]:
+    filters = [{"region": query["region"], "term": search_term(query.get("keyword")),
+                "category": query.get("category"), "max_price": query.get("max_price"),
+                "currency": query["currency"]} for query in queries]
+    batch = await tools.product_candidates(filters, selection["days"])
+    if (len(batch["groups"]) != len(queries)
+            or any(batch["versions"][key] != selection["versions"][key] for key in ("catalog", "ranking"))):
+        raise ValueError("CANDIDATE_SNAPSHOT_CHANGED")
+    return {q["query_id"]: candidate_group(q, batch, index) for index, q in enumerate(queries)}
+
+
 async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPort,
                           previous: Mapping[str, dict[str, Any]],
-                          *, batches_out: list[list[str]] | None = None, bound: Mapping[str, Any] | None = None) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], list[str], dict[str, str]]:
+                          *, batches_out: list[list[str]] | None = None, bound: Mapping[str, Any] | None = None,
+                          selection: Mapping[str, Any] | None = None) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], list[str], dict[str, str]]:
     if not 1 <= len(queries) <= 6:
         raise ValueError("the plan must contain 1 to 6 product queries")
     pending = {query.get("query_id") or f"query-{index+1}": query for index, query in enumerate(queries)}
@@ -772,7 +826,34 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
         if batches_out is not None:
             batches_out.append(list(ready))
 
+        catalog: dict[str, tuple[dict[str, Any], str]] = {}
+        invalid: dict[str, ValueError] = {}
+        requests = []
+        for name in ready:
+            query = pending[name]
+            if query.get("tool_kind") in {"product_trend", "product_creators"} or bound and bound["region"] == query.get("region"):
+                continue
+            try:
+                arguments = _catalog_arguments(query, completed)
+            except ValueError as exc:
+                invalid[name] = exc
+                continue
+            market = (selection and arguments["tool_kind"] == "product_search"
+                      and (arguments.get("keyword") or arguments.get("category")))
+            if market:
+                region = arguments["region"]
+                currency = selection["currencies"].get(region) if selection["currencies"] else selection["currency"]
+                arguments.update(query_id=name, currency=currency)
+            key = _fingerprint({"arguments": arguments, "selection": selection if market else None,
+                                "dependencies": {dep: completed[dep] for dep in query.get("depends_on", [])}})
+            catalog[name] = arguments, key
+            if market and key not in previous:
+                requests.append(arguments)
+        batch = asyncio.create_task(_candidate_batch(tools, requests, selection)) if requests and selection else None
+
         async def execute(name: str) -> tuple[str, dict[str, Any], str, bool]:
+            if name in invalid:
+                raise invalid[name]
             query = pending[name]
             tool_kind = query.get("tool_kind") or ("product_ranking" if query.get("ranking_limit") is not None else "product_search")
             if tool_kind in {"product_trend", "product_creators"}:
@@ -783,6 +864,8 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
                     prods = _extract_products(src)
                     if not prods:
                         raise ValueError("PRODUCT_BINDING_SOURCE_EMPTY")
+                    if "market" in src and len(prods) != 1:
+                        raise ValueError("PRODUCT_BINDING_AMBIGUOUS")
                     product = prods[0]
                     if query.get("region") and product.get("region") != query["region"]:
                         raise ValueError("PRODUCT_BINDING_MARKET_MISMATCH")
@@ -824,37 +907,11 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
             if bound and query.get("region") == bound["region"]:
                 return name, {"products": [dict(bound)]}, _fingerprint({"query": query, "bound": bound}), False
 
-            catalog_meta_keys = {
-                "query_id", "depends_on", "category_from_query", "tool_kind",
-                "product_id", "product_id_from_query", "trend_days", "creator_limit",
-            }
-            arguments = {key: value for key, value in query.items() if key not in catalog_meta_keys}
-            source_query = query.get("category_from_query")
-            if source_query is not None:
-                source = completed[source_query]
-                products = source.get("products", source.get("data", []))
-                if isinstance(products, dict):
-                    products = products.get("products", [])
-                if not isinstance(products, list) or not products:
-                    raise ValueError("CATEGORY_BINDING_SOURCE_EMPTY")
-                first = products[0]
-                if not isinstance(first, Mapping) or first.get("category") is None:
-                    raise ValueError("CATEGORY_BINDING_CATEGORY_MISSING")
-                category = first["category"]
-                if not isinstance(category, str) or not category.strip():
-                    raise ValueError("CATEGORY_BINDING_CATEGORY_INVALID")
-                arguments["category"] = category
-            try:
-                arguments = ProductQuery.model_validate({**arguments, "tool_kind": tool_kind}).model_dump(exclude=catalog_meta_keys - {"tool_kind"})
-                if arguments.get("ranking_limit") is None:
-                    arguments.pop("ranking_limit", None)
-            except ValidationError as error:
-                if source_query is not None:
-                    raise ValueError("CATEGORY_BINDING_CATEGORY_INVALID") from error
-                raise
-            key = _fingerprint({"arguments": arguments, "dependencies": {dep: completed[dep] for dep in query.get("depends_on", [])}})
+            arguments, key = catalog[name]
             if key in previous:
                 return name, dict(previous[key]), key, True
+            if batch is not None and "query_id" in arguments:
+                return name, (await batch)[name], key, False
             return name, dict(await tools.search_products(arguments)), key, False
 
         tasks = [asyncio.create_task(execute(name), name=name) for name in ready]
@@ -866,6 +923,7 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
                 failures[name] = str(outcome) if str(outcome) in {
                     "CATEGORY_BINDING_SOURCE_EMPTY", "CATEGORY_BINDING_CATEGORY_MISSING", "CATEGORY_BINDING_CATEGORY_INVALID",
                     "PRODUCT_BINDING_SOURCE_EMPTY", "PRODUCT_BINDING_ID_MISSING",
+                    "PRODUCT_BINDING_AMBIGUOUS", "CATEGORY_BINDING_AMBIGUOUS", "CANDIDATE_SNAPSHOT_CHANGED",
                     "PRODUCT_BINDING_MARKET_MISMATCH", "PRODUCT_BINDING_ID_MISMATCH",
                 } else type(outcome).__name__
                 del pending[name]

@@ -16,6 +16,7 @@ from langgraph.graph import START
 from flmh_agent.application.workflow import build_workflow, selected_query_region, upgrade_slot_checkpoint
 from flmh_agent.config import Settings
 from flmh_agent.domain.content import ContentBusinessError
+from flmh_agent.domain.market import choose_market_product
 from flmh_agent.domain.models import AgentInput, AgentState, ConfirmationInput, MediaHandoff, RevisionInput
 from flmh_agent.domain.media_production import MEDIA_TERMINAL_STATUSES, MediaProductionRequest, explicit_media_options, media_status
 from flmh_agent.domain.planning import explicit_revision_slots, find_budget_currency, language_revision_slots, money_revision_slots
@@ -274,6 +275,16 @@ class AgentApplication:
                 or revision.user_request and re.search(r"改为|改成|修改为|修改成|调整为|调整成|提示词|时长|比例", revision.user_request)
             ))
             updates = {**money, **lang, **revision.slot_updates}
+            choice = values.get("market_choice", {})
+            decision = values.get("market_decision", {})
+            if updates.get("product_id") and decision and user_request == values["user_request"]:
+                choice = choose_market_product(decision, updates["product_id"], normalize_slots(updates)["region"] if updates.get("region") else None)
+                updates["region"] = choice["region"]
+                updates.setdefault("product_currency", choice["facts"]["currency"])
+                if choice["query"].get("max_price") is not None:
+                    updates.setdefault("product_max_price", choice["query"]["max_price"])
+            elif user_request != values["user_request"] or "product_id" in updates or "product" in updates:
+                choice = {}
             overrides = {**values.get("slot_overrides", {}), **updates}
             currency = values.get("budget_currency_override") if user_request == values["user_request"] else None
             if "budget_max" in money:
@@ -288,6 +299,7 @@ class AgentApplication:
                     and overrides == values.get("slot_overrides", {}) and currency == values.get("budget_currency_override")):
                 return _snapshot_response(run_id, previous)
             state = {"run_id": run_id, "user_request": user_request, "slot_updates": updates, "budget_currency_override": currency,
+                     "market_choice": choice,
                      "revision": revision.expected_revision + 1}
             fingerprint_input = {"user_request": user_request, "slot_updates": overrides}
             if currency:
@@ -572,6 +584,9 @@ class _DisconnectedTools:
     async def product_versions(self) -> Mapping[str, Any]:
         raise RuntimeError("state lookup does not use the product tools")
 
+    async def product_candidates(self, filters: list[dict[str, Any]], days: int) -> Mapping[str, Any]:
+        raise RuntimeError("state lookup does not use the product tools")
+
     async def search_products(self, query: Mapping[str, Any]) -> Mapping[str, Any]:
         raise RuntimeError("state lookup does not use the product tools")
 
@@ -682,6 +697,9 @@ class _LazyToolSession:
 
     async def product_versions(self) -> Mapping[str, Any]:
         return await (await self._connected()).product_versions()
+
+    async def product_candidates(self, filters: list[dict[str, Any]], days: int) -> Mapping[str, Any]:
+        return await (await self._connected()).product_candidates(filters, days)
 
     async def search_products(self, query: Mapping[str, Any]) -> Mapping[str, Any]:
         return await (await self._connected()).search_products(query)
@@ -798,6 +816,8 @@ def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
         "productDaily": values.get("product_daily", {}),
         "contentBrief": values.get("content_brief", {}),
         "decisionFacts": values.get("decision_facts", {}),
+        "marketDecision": values.get("market_decision", {}),
+        "marketChoice": values.get("market_choice", {}).get("productId"),
         "dataVersions": values.get("data_versions", {}),
         "quote": {} if values.get("required_slots") else values.get("quote", {}),
         "businessCode": values.get("business_code") or None,

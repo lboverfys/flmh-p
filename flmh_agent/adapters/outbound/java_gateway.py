@@ -20,6 +20,12 @@ class JavaGatewayClient:
     async def product_versions(self) -> dict[str, Any]:
         return await self._request("GET", "/api/v1/products/catalog/revisions")
 
+    async def product_candidates(self, filters: list[dict[str, Any]], days: int) -> dict[str, Any]:
+        return await self._request("POST", "/api/v1/products/candidates", json={
+            "filters": [{("maxPrice" if key == "max_price" else key): value for key, value in item.items()
+                         if value is not None} for item in filters], "days": days,
+        })
+
     async def search_products(self, query: Mapping[str, Any]) -> dict[str, Any]:
         params = {"region": query["region"], "limit": query.get("limit", 20)}
         if query.get("keyword"):

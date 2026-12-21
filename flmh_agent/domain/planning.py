@@ -83,7 +83,8 @@ class RuleBasedPlanner:
         request_regions = _find_regions(filters)
         explicit_kb = "知识库" in text or "检索资料" in text
         wants_trend_dag = any(term in text for term in TREND_QUERY_TERMS)
-        wants_creators_dag = any(term in text for term in CREATOR_QUERY_TERMS) and not any(term in text for term in CREATOR_COUNT_TERMS)
+        wants_creators_dag = (any(term in text for term in CREATOR_QUERY_TERMS)
+                              and not any(term in text for term in (*CREATOR_COUNT_TERMS, "达人覆盖")))
         compound_rag_and_search = has_rag_intent and not explicit_kb and (wants_trend_dag or wants_creators_dag or (bool(request_regions) and any(k in text for k in ("查", "找", "选品"))))
         if knowledge_query and not wants_content and not compound_rag_and_search:
             return AgentPlan(summary="本地规则规划；检索已配置知识库并保留来源。", queries=[], create_content=False,
@@ -101,7 +102,8 @@ class RuleBasedPlanner:
             any(term in folded for term in pure_bi_agg_terms)
             or not (wants_content or wants_trend_dag or wants_creators_dag)
         )
-        if is_bi_intent and not normalized["product_id"]:
+        if (is_bi_intent and not normalized["product_id"] and len(request_regions) < 2
+                and not any(term in text for term in ("选品", "推荐", "对比", "比较"))):
             return AgentPlan(
                 summary="本地规则规划；将问题交给受控 BI SQL 服务。",
                 queries=[],
@@ -225,7 +227,14 @@ def request_amounts(text: str, create_content: bool) -> dict[str, float]:
     return amounts
 
 
-def _regional_filters(text: str, regions: list[str], create_content: bool) -> dict[str, tuple[str | None, float | None]]:
+def regional_currencies(text: str, create_content: bool) -> dict[str, str | None]:
+    currencies: dict[str, str | None] = {}
+    _regional_filters(text, _find_regions(text), create_content, currencies)
+    return currencies
+
+
+def _regional_filters(text: str, regions: list[str], create_content: bool,
+                      currencies: dict[str, str | None] | None = None) -> dict[str, tuple[str | None, float | None]]:
     if len(regions) < 2:
         return {}
     scoped = {}
@@ -242,6 +251,8 @@ def _regional_filters(text: str, regions: list[str], create_content: bool) -> di
             keyword = _find_keyword(part) if local else None
             price = request_amounts(part, create_content).get("product_max_price")
             for region in active:
+                if currencies is not None and price is not None:
+                    currencies[region] = find_product_currency(part, create_content=create_content)
                 previous_keyword, previous_price = scoped.get(region, (None, None))
                 scoped[region] = (keyword or previous_keyword, price if price is not None else previous_price)
     return scoped
@@ -339,7 +350,7 @@ def _find_keyword(text: str) -> str | None:
         "请帮我", "请给我", "帮我", "给我", "帮忙", "请问", "请", "在", "查找", "查询", "搜索", "查", "找",
         "生成", "制作", "写一段", "写一份", "写个", "写", "比较", "对比", "选品并", "选品", "商品", "产品",
         "文案", "口播", "脚本", "内容", "视频", "图片", "一份", "一款", "带货达人", "关联达人", "带货", "看看", "最近", "新品", "爆品", "热门", "推荐", "预算", "最多", "不超过", "不高于", "并且", "以及", "并",
-        "销量趋势", "近30天趋势", "趋势图", "销售趋势", "走势", "趋势",
+        "销量趋势", "近30天趋势", "趋势图", "销售趋势", "走势", "趋势", "达人覆盖率", "达人覆盖", "增长率", "增速", "涨幅",
         *(item[0] for item in _LANGUAGE_ALIASES),
         *REGION_ALIASES.keys(),
     ):

@@ -1,0 +1,105 @@
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Mapping
+from datetime import datetime
+from typing import Any
+
+from .content import fact_reference
+from .selection import compare_candidates, identify_variants, screen_candidate
+
+RULE_VERSION = "market-selection-v1"
+
+
+def candidate_group(query: dict[str, Any], batch: Mapping[str, Any], index: int) -> dict[str, Any]:
+    as_of = batch["asOf"]
+    cutoff = datetime.fromisoformat(as_of.replace("Z", "+00:00"))
+    group = batch["groups"][index]
+    if cutoff.tzinfo is None or group["filterIndex"] != index or len(group["candidates"]) > 50:
+        raise ValueError("candidate response does not match requested snapshot")
+    screened = []
+    seen = set()
+    for entry in group["candidates"]:
+        product = entry["product"]
+        if not product.get("id") or product["id"] in seen:
+            raise ValueError("missing or duplicate candidate ID")
+        seen.add(product["id"])
+        item = screen_candidate(entry, query)
+        if item["checks"]["provenance"] == "PASS" and datetime.fromisoformat(
+                product["observedAt"].replace("Z", "+00:00")) > cutoff:
+            raise ValueError("candidate observation exceeds as_of")
+        screened.append({**item, "facts": fact_reference(product), "metrics": entry["metrics"],
+                         "as_of": as_of, "query": query})
+    return {"products": [entry["product"] for entry, item in zip(group["candidates"], screened) if item["eligible"]],
+            "market": {"as_of": as_of, "versions": batch["versions"], "truncated": group["truncated"],
+                       "query": query, "candidates": screened}}
+
+
+def _sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
+    facts = item["facts"]
+    ranks = item["percentiles"]
+    # Only compare ranks within the same market and currency. Unknown ranks sort after observed ones.
+    scores = [ranks.get(name, {}).get("value") for name in ("growth", "sales7d", "coverage")]
+    return (not item["eligible"], facts.get("region") or "", facts.get("category") or "", facts.get("currency") or "",
+            facts.get("source") or "", *((value is None, -value if value is not None else 0) for value in scores),
+            item["productId"])
+
+
+def market_decision(results: list[dict[str, Any]], request: str) -> dict[str, Any]:
+    groups = [row["market"] for row in results if "market" in row]
+    if not groups:
+        return {}
+    items = [{**row, "reasons": list(row["reasons"]), "missing": list(row["missing"]), "checks": dict(row["checks"])}
+             for group in groups for row in group["candidates"]]
+    for item in items:
+        metrics = item["metrics"]
+        for name, required, present, reason in (
+            ("coverage", "达人覆盖" in request, metrics["coverage"].get("rate") is not None, "缺少完整的同窗口达人覆盖证据"),
+            ("growth", any(term in request for term in ("增长率", "增速", "涨幅")),
+             metrics["sales"].get("growthRate") is not None, "缺少可计算增长的有效观测或正基准"),
+        ):
+            if required and not present:
+                item["eligible"] = False
+                item["checks"][name] = "UNKNOWN"
+                item["missing"].append(name)
+                item["reasons"].append(reason)
+    identify_variants(items)
+    compare_candidates(items)
+    items.sort(key=_sort_key)
+    eligible = [item for item in items if item["eligible"]]
+    categories: dict[str, set[str]] = defaultdict(set)
+    for item in eligible:
+        if not item["query"].get("category"):
+            categories[item["query"]["query_id"]].add(item["facts"]["category"])
+    ambiguous = any(len(options) > 1 for options in categories.values())
+    missing = sorted({field for item in items if "FAIL" not in item["checks"].values() for field in item["missing"]})
+    truncated = any(group["truncated"] for group in groups)
+    if ambiguous:
+        action, reason, missing = "CLARIFY", "同一检索词命中多个类目，请补充品类或明确选中具体商品。", ["product"]
+    elif eligible:
+        action, missing = "RECOMMEND", []
+        reason = f"有 {len(set(row['productId'] for row in eligible))} 件商品符合条件。按组内增长、销量和达人覆盖分位依次比较，缺测值不计分。"
+    elif missing:
+        action, reason = "CLARIFY", "关键条件或商品证据不足，请补充条件或重新选择。"
+    elif truncated:
+        action, reason, missing = "CLARIFY", "已展示的候选均不合格，请缩小检索范围。", ["product"]
+    else:
+        action, reason = "ABSTAIN", "没有符合全部硬约束的候选，暂不推荐。"
+    scopes = [{key: group[key] for key in ("query", "versions", "as_of", "truncated")} for group in groups]
+    return {"action": action, "reason": reason, "missing": missing, "ruleVersion": RULE_VERSION,
+            "as_of": max(group["as_of"] for group in groups), "scopes": scopes, "truncated": truncated,
+            "candidateIds": list(dict.fromkeys(row["productId"] for row in eligible)), "candidates": items}
+
+
+def choose_market_product(decision: Mapping[str, Any], product_id: str, region: str | None) -> dict[str, Any]:
+    matches = [item for item in decision["candidates"] if item["productId"] == product_id and item["eligible"]
+               and (not region or item["region"] == region)]
+    if not matches:
+        raise ValueError("该商品未通过当前选品条件，请先修订条件或选择合格商品。")
+    return min(matches, key=lambda item: (item["query"].get("max_price") is None, item["query"].get("max_price") or 0))
+
+
+def same_choice(choice: Mapping[str, Any], product: Mapping[str, Any]) -> bool:
+    return all(choice["facts"].get(key) == product.get(key) for key in (
+        "id", "region", "category", "title", "currency", "price", "source", "offShelf",
+    ))

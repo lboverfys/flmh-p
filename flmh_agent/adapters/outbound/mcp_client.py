@@ -15,7 +15,7 @@ from flmh_agent.domain.identity import UserIdentity, current_identity
 
 
 REQUIRED_TOOLS = {
-    "product_ranking", "product_creator_observations", "product_versions",
+    "product_ranking", "product_creator_observations", "product_versions", "product_candidates",
     "product_search", "product_history", "product_detail", "content_quote_create", "content_quote_confirm", "content_quote_invalidate", "content_task_submit", "content_task_get",
     "content_task_verify", "content_task_retry",
 }
@@ -63,6 +63,9 @@ class McpProductContentAdapter:
 
     async def product_versions(self) -> dict[str, Any]:
         return await self._call("product_versions", {})
+
+    async def product_candidates(self, filters: list[dict[str, Any]], days: int) -> dict[str, Any]:
+        return await self._call("product_candidates", {"filters": filters, "days": days})
 
     async def search_products(self, query: dict[str, Any]) -> dict[str, Any]:
         kind = ProductQuery.model_validate(query).tool_kind

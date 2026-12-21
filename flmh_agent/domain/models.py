@@ -32,6 +32,20 @@ class ProductDailyQuery(ProductLookupQuery):
     before_date: date | None = None
 
 
+class CandidateFilter(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    region: str = Field(pattern=r"^[A-Z]{2}$")
+    term: str | None = Field(default=None, min_length=1, max_length=128)
+    category: str | None = Field(default=None, min_length=1, max_length=128)
+    max_price: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
+
+    def model_post_init(self, __context: Any) -> None:
+        if not (self.term or "").strip() and not (self.category or "").strip():
+            raise ValueError("candidate search requires a term or category")
+
+
 class ProductQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -256,6 +270,8 @@ class AgentState(TypedDict, total=False):
     product_daily: dict[str, Any]
     selected_product: dict[str, Any]
     decision_facts: dict[str, Any]
+    market_decision: dict[str, Any]
+    market_choice: dict[str, Any]
     data_versions: dict[str, Any]
     content_brief: dict[str, Any]
     quote: dict[str, Any]
