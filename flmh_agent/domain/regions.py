@@ -10,7 +10,7 @@ _NAMES = "|".join(name for name in REGION_ALIASES if not name.isascii())
 _CODES = "|".join(sorted(set(REGION_ALIASES.values()) | {"UK", "USA"}, key=len, reverse=True))
 # Do not extract a market from a language tag, product identifier, currency code or brand name.
 REGION_NAME = (rf"(?:(?:{_NAMES})(?!语|文)|(?<![A-Za-z0-9_.-])(?<!商品)(?<!产品)"
-               rf"(?<!product )(?<!Product )(?:{_CODES})(?![A-Za-z0-9_.-]))")
+               rf"(?<!product )(?<!Product )(?:{_CODES}|(?i:UK|USA))(?![A-Za-z0-9_.-]))")
 _REGION = re.compile(REGION_NAME)
 
 

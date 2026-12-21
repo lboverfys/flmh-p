@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from decimal import Decimal
 from typing import Protocol
 
 from .models import AgentPlan, ProductQuery, validated_amount
@@ -37,7 +38,7 @@ _LANGUAGE_ALIASES = (
 )
 _BCP47_TAG = re.compile(r"(?<![A-Za-z])(en-US|en-GB|id-ID|th-TH|vi-VN|ms-MY|ja-JP|zh-CN|en|id|th|vi|ms|ja|zh)(?![A-Za-z])")
 
-_AMOUNT = r"\s*(人民币|美元|美金|[A-Z]{3}|¥|￥)?\s*(\d+(?:\.\d+)?)\s*(人民币|美元|美金|[A-Z]{3}|元)?"
+_AMOUNT = r"\s*(人民币|美元|美金|[A-Z]{3}|¥|￥)?\s*(\d+(?:\.\d+)?)\s*(人民币|美元|美金|[A-Z]{3}(?![A-Z])|元)?"
 _CHANGE = r"\s*(?:改为|改成|修改为|修改成|调整为|调整成|[:：=]|为)?\s*"
 _LIMIT = r"(?:不超过|不高于|最多)"
 _BUDGET = re.compile(r"(?:创作|内容(?:生产)?|制作|生产)?预算(?:上限)?" + _CHANGE + _LIMIT + "?" + _AMOUNT, re.I)
@@ -79,7 +80,7 @@ class RuleBasedPlanner:
         if not text:
             raise ValueError("user_request is required")
         normalized = normalize_slots(dict(slots))
-        ranking = re.fullmatch(r"(?:请|请帮我)?(?:查询|查看|查|看)?\s*(" + "|".join(REGION_ALIASES) + r"|[A-Z]{2})\s*(?:地区)?商品榜单(?:前\s*(\d{1,3})\s*(?:名|个|件)?)?[。？?]?", text)
+        ranking = re.fullmatch(r"(?:请|请帮我)?(?:查询|查看|查|看)?\s*(" + "|".join(REGION_ALIASES) + r"|[A-Z]{2})\s*(?:地区)?商品榜单(?:前\s*(\d{1,3})\s*(?:名|个|件)?)?[。？?]?", text, re.I)
         if ranking:
             region = normalized["region"] if slots.get("region") else canonical_region(ranking[1])
             return AgentPlan(summary="按地区读取已发布榜单索引。", queries=[ProductQuery(region=region, ranking_limit=int(ranking[2] or 20))],
@@ -222,9 +223,12 @@ def explicit_product_id(text: str, slots: Mapping[str, object]) -> str | None:
 
 def _money_matches(text: str, create_content: bool) -> tuple[re.Match | None, re.Match | None]:
     text = without_media_fields(text)
-    if re.search(r"(?:预算|价格|单价|售价|限价)(?:上限)?" + _CHANGE + _LIMIT
-                 + r"?\s*(?:人民币|美元|美金|[A-Z]{3}|¥|￥)?\s*(?:[-－]\s*\d|NaN|Infinity|\d+(?:\.\d+)?[eE][+-]?\d)", text, re.I):
-        raise ValueError("金额必须是非负十进制数")
+    label = r"(?:预算|价格|单价|售价|限价)(?:上限)?" + _CHANGE + _LIMIT + "?"
+    if not create_content:
+        label = "(?:" + label + "|" + _LIMIT + ")"
+    if re.search(label + r"\s*(?:人民币|美元|美金|[A-Z]{3}|¥|￥)?\s*"
+                 r"(?:[−－-]\s*\d|NaN|Infinity|\d+(?:\.\d+)?[eE][+-]?\d|\d+\.\d+[.,]\d|\d+,\d)", text, re.I):
+        raise ValueError("金额必须是无分组符的非负十进制数")
     price = _PRICE.search(text)
     remaining = _PRICE.sub(" ", text)
     budget = None
@@ -238,11 +242,20 @@ def _money_matches(text: str, create_content: bool) -> tuple[re.Match | None, re
     return price, budget
 
 
+def _amount(match: re.Match) -> float:
+    exact = Decimal(match[2])
+    number = float(exact)
+    if exact.as_tuple().exponent < -4 or Decimal(str(number)) != exact:
+        raise ValueError("金额超出可表示精度，最多保留四位小数")
+    _currency(match)
+    return validated_amount(number)
+
+
 def request_amounts(text: str, create_content: bool) -> dict[str, float]:
     price, budget = _money_matches(text, create_content)
-    amounts = {"product_max_price": validated_amount(float(price[2]))} if price else {}
+    amounts = {"product_max_price": _amount(price)} if price else {}
     if budget:
-        amounts["budget_max"] = validated_amount(float(budget[2]))
+        amounts["budget_max"] = _amount(budget)
     return amounts
 
 
@@ -396,14 +409,11 @@ def find_product_currency(text: str, *, create_content: bool) -> str | None:
 def _currency(match: re.Match | None) -> str | None:
     if not match:
         return None
-    unit = (match.group(1) or match.group(3) or "").upper()
-    if unit in {"人民币", "RMB", "CNY", "¥", "￥", "元"}:
-        return "CNY"
-    if unit in {"美元", "美金", "USD"}:
-        return "USD"
-    if re.fullmatch(r"[A-Z]{3}", unit):
-        return unit
-    return None
+    aliases = {"人民币": "CNY", "RMB": "CNY", "¥": "CNY", "￥": "CNY", "元": "CNY", "美元": "USD", "美金": "USD"}
+    units = {aliases.get(token.upper(), token.upper()) for token in (match[1], match[3]) if token}
+    if len(units) > 1:
+        raise ValueError("同一金额的前后币种不一致")
+    return next(iter(units), None)
 
 
 def original_query_terms(text: str, slots: Mapping[str, object], queries: list[ProductQuery],
@@ -430,6 +440,8 @@ def original_query_terms(text: str, slots: Mapping[str, object], queries: list[P
             term = explicit["product"]
         elif len(quoted) == 1 and not query.category_from_query and not query.category:
             term = quoted[0].strip()
+        elif not query.category_from_query and not query.category and regional.get(query.region, (None, None))[0]:
+            term = regional[query.region][0]
         elif term:
             original = re.search(re.escape(term.strip()), request, re.IGNORECASE)
             if original:
@@ -438,11 +450,13 @@ def original_query_terms(text: str, slots: Mapping[str, object], queries: list[P
                 term = regional.get(query.region, (None, None))[0] or _find_keyword(request)
                 if not term or term not in request:
                     raise ValueError("catalog keyword must be grounded in the original request")
+        elif not query.category_from_query and not query.category and not explicit_product_id(request, slots):
+            term = _find_keyword(request)
         limit = regional.get(query.region, (None, None))[1] if local_prices else price
         if "product_max_price" in slots:
             limit = explicit["product_max_price"]
-        elif limit is None and not local_prices:
-            limit = query.max_price
+        elif limit is None and query.max_price is not None:
+            raise ValueError("catalog price limit must match an explicit amount for the requested market")
         result.append(ProductQuery.model_validate({**query.model_dump(), "keyword": term, "max_price": limit}))
     return result
 
