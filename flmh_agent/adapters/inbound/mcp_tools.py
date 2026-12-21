@@ -110,6 +110,7 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         budget_max: float | None = None,
         target_language: str | None = None,
         scope: dict[str, Any] | None = None,
+        reference: dict[str, Any] | None = None,
         budget_currency: Annotated[str | None, Field(pattern=r"^[A-Z]{3}$")] = None,
     ) -> dict[str, Any]:
         """Create a content quote. It does not submit a production task."""
@@ -123,6 +124,8 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
             payload["target_language"] = target_language
         if scope is not None:
             payload["scope"] = scope
+        if reference is not None:
+            payload["reference"] = reference
         if budget_currency:
             payload["budget_currency"] = budget_currency
         return await _content_result(gateway.create_quote(payload))
@@ -216,6 +219,7 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         duration_seconds: Annotated[int, Field(strict=True, ge=2, le=15)],
         budget_max: Annotated[float, Field(ge=0, allow_inf_nan=False)],
         scope: dict[str, Any] | None = None,
+        reference: dict[str, Any] | None = None,
         budget_currency: Annotated[str | None, Field(pattern=r"^[A-Z]{3}$")] = None,
         origin_run_id: Annotated[str | None, Field(min_length=1, max_length=96)] = None,
         target_language: Annotated[str | None, Field(pattern=r"^[a-z]{2}(?:-[A-Z]{2})?$")] = None,
@@ -228,6 +232,7 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
             **({"target_language": target_language} if target_language else {}),
             **({"budget_currency": budget_currency} if budget_currency else {}),
             **({"scope": scope} if scope is not None else {}),
+            **({"reference": reference} if reference is not None else {}),
         }))
 
     @server.tool(name="media_production_submit")

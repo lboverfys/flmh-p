@@ -39,6 +39,8 @@ class JavaGatewayClient:
             payload["targetLanguage"] = request["target_language"]
         if request.get("scope") is not None:
             payload["scope"] = request["scope"]
+        if request.get("reference") is not None:
+            payload["reference"] = request["reference"]
         if request.get("budget_currency"):
             payload["budgetCurrency"] = request["budget_currency"]
         return await self._request("POST", "/api/v1/content/quotes", json=payload)
@@ -137,6 +139,8 @@ class JavaGatewayClient:
             payload["targetLanguage"] = request["target_language"]
         if request.get("scope") is not None:
             payload["scope"] = request["scope"]
+        if request.get("reference") is not None:
+            payload["reference"] = request["reference"]
         if request.get("budget_currency"):
             payload["budgetCurrency"] = request["budget_currency"]
         if request.get("origin_run_id"):
