@@ -66,6 +66,11 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         stateless_http=True,
     )
 
+    @server.tool(name="product_versions")
+    async def product_versions() -> dict[str, Any]:
+        """Read committed product and published ranking revisions for bounded query reuse."""
+        return await gateway.product_versions()
+
     @server.tool(name="product_search")
     async def product_search(
         region: str,

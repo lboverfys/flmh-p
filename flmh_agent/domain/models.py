@@ -156,6 +156,11 @@ class ContentBrief(BaseModel):
     target_language: str | None = Field(default=None, pattern=r"^[a-z]{2}(?:-[A-Z]{2})?$")
     source: Literal["INPUT_REQUEST"]
     provider: str
+    facts: dict[str, Any] = Field(default_factory=dict)
+    rule_version: str | None = None
+    evidence_version: str | None = None
+    evidence: list[dict[str, str]] = Field(default_factory=list)
+    draft_digest: str | None = None
 
 
 SlotAmount = Annotated[int, Field(strict=True, ge=0)] | Annotated[float, Field(strict=True, ge=0, allow_inf_nan=False)]
@@ -250,6 +255,8 @@ class AgentState(TypedDict, total=False):
     product_detail: dict[str, Any]
     product_daily: dict[str, Any]
     selected_product: dict[str, Any]
+    decision_facts: dict[str, Any]
+    data_versions: dict[str, Any]
     content_brief: dict[str, Any]
     quote: dict[str, Any]
     budget_ok: bool

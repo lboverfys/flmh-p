@@ -567,6 +567,9 @@ class AgentApplication:
 
 
 class _DisconnectedTools:
+    async def product_versions(self) -> Mapping[str, Any]:
+        raise RuntimeError("state lookup does not use the product tools")
+
     async def search_products(self, query: Mapping[str, Any]) -> Mapping[str, Any]:
         raise RuntimeError("state lookup does not use the product tools")
 
@@ -674,6 +677,9 @@ class _LazyToolSession:
                 await self._owner
                 raise RuntimeError("MCP tool session closed before becoming available")
         return self._tools
+
+    async def product_versions(self) -> Mapping[str, Any]:
+        return await (await self._connected()).product_versions()
 
     async def search_products(self, query: Mapping[str, Any]) -> Mapping[str, Any]:
         return await (await self._connected()).search_products(query)
@@ -789,6 +795,8 @@ def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
         "productDetail": values.get("product_detail", {}),
         "productDaily": values.get("product_daily", {}),
         "contentBrief": values.get("content_brief", {}),
+        "decisionFacts": values.get("decision_facts", {}),
+        "dataVersions": values.get("data_versions", {}),
         "quote": {} if values.get("required_slots") else values.get("quote", {}),
         "businessCode": values.get("business_code") or None,
         "contentTask": values.get("content_task", {}),

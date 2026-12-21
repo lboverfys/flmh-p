@@ -17,6 +17,9 @@ class JavaGatewayClient:
         self.settings = settings
         self._client = client
 
+    async def product_versions(self) -> dict[str, Any]:
+        return await self._request("GET", "/api/v1/products/catalog/revisions")
+
     async def search_products(self, query: Mapping[str, Any]) -> dict[str, Any]:
         params = {"region": query["region"], "limit": query.get("limit", 20)}
         if query.get("keyword"):
