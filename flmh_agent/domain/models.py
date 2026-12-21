@@ -172,6 +172,8 @@ class ContentBrief(BaseModel):
     provider: str
     facts: dict[str, Any] = Field(default_factory=dict)
     rule_version: str | None = None
+    retrieval_source: str | None = None
+    corpus_version: str | None = None
     evidence_version: str | None = None
     evidence: list[dict[str, str]] = Field(default_factory=list)
     draft_digest: str | None = None
@@ -272,6 +274,7 @@ class AgentState(TypedDict, total=False):
     decision_facts: dict[str, Any]
     market_decision: dict[str, Any]
     market_choice: dict[str, Any]
+    rule_cache: dict[str, Any]
     data_versions: dict[str, Any]
     content_brief: dict[str, Any]
     quote: dict[str, Any]

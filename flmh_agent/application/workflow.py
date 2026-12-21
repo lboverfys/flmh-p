@@ -146,6 +146,7 @@ def build_workflow(
             "reused_queries": [],
             "knowledge_result": state.get("knowledge_result", {}) if plan.knowledge_query else {},
             "knowledge_cache_key": state.get("knowledge_cache_key", "") if plan.knowledge_query else "",
+            "rule_cache": state.get("rule_cache", {}) if plan.content_type == "product_script" and "content_brief" not in invalidated else {},
             "configuration_todos": [],
             "conclusion_dependencies": {name: snapshot for name, snapshot in state.get("conclusion_dependencies", {}).items()
                                         if name not in invalidated},
@@ -205,20 +206,24 @@ def build_workflow(
             return {"error": "知识库适配尚未配置；未生成检索结果。", "configuration_todos": [
                 "BGE_M3_URL", "BGE_M3_MODEL", "BGE_M3_DIMENSION", "BGE_RERANKER_URL", "BGE_RERANKER_MODEL", "ELASTICSEARCH_URL", "ELASTICSEARCH_INDEX"
             ]}
-        query = state["plan"]["knowledge_query"]
-        slots = state.get("slot_values", {})
-        version = (settings.rag_corpus_version if settings else "") or getattr(knowledge_query, "corpus_version", "")
-        read_version = getattr(knowledge_query, "active_corpus_version", None) if not version else None
-        if read_version:
-            version = await read_version()
+        loaded = await load_evidence(state, state["plan"]["knowledge_query"], state.get("knowledge_cache_key"),
+                                     state.get("knowledge_result"))
+        return {"knowledge_result": loaded["result"], "knowledge_cache_key": loaded["key"]}
+
+    async def load_evidence(state: AgentState, query: str, previous_key: str | None,
+                            previous: Mapping[str, Any] | None) -> dict[str, Any]:
+        slots = state["slot_values"]
+        read_version = getattr(knowledge_query, "active_corpus_version", None)
+        version = (await read_version() if read_version else getattr(knowledge_query, "corpus_version", "")
+                   or (settings.rag_corpus_version if settings else ""))
         key = _fingerprint({"query": query, "corpus_version": version,
-                            "deps": {k: slots.get(k) for k in ("product", "region", "target_language")}})
-        if version and key == state.get("knowledge_cache_key") and state.get("knowledge_result"):
-            return {}
+                            "deps": {k: slots.get(k) for k in ("product_id", "product", "region", "target_language")}})
+        if version and key == previous_key and previous:
+            return {"key": key, "result": dict(previous)}
         result = dict(await knowledge_query.retrieve(query))
         if read_version and await read_version() != version:
-            key = ""
-        return {"knowledge_result": {**result, "corpusVersion": version if key else None}, "knowledge_cache_key": key}
+            raise RuntimeError("published corpus changed during evidence retrieval")
+        return {"result": {**result, "corpusVersion": version or None}, "key": key if version else ""}
 
     async def search_products(state: AgentState) -> dict[str, Any]:
         queries = state["plan"]["queries"]
@@ -333,17 +338,25 @@ def build_workflow(
             result.update(required_slots=["budget_max"], error="内容生产需要明确且至少为 0.01 的预算上限；尚未创建报价或任务。")
         return result
 
-    def prepare_content_request(state: AgentState) -> dict[str, Any]:
+    async def prepare_content_request(state: AgentState) -> dict[str, Any]:
         explicit_lang = state.get("slot_values", {}).get("target_language") or state["plan"].get("target_language")
         effective_lang = explicit_lang or default_language_for_region(
             selected_query_region(state),
             settings.agent_region_language_map_json if settings else None,
             settings.agent_default_language if settings else "en-US",
         )
+        knowledge = state.get("knowledge_result", {})
+        rule_cache = state.get("rule_cache", {})
+        if knowledge_query and state["plan"]["content_type"] == "product_script" and not state["plan"].get("knowledge_query"):
+            facts = state["decision_facts"]
+            query = (f"{facts['region']} {facts.get('category') or ''} {effective_lang} 营销合规 价格折扣 "
+                     f"销量 规格 达人覆盖 绝对化承诺 {state['user_request']}")
+            rule_cache = await load_evidence(state, query, rule_cache.get("key"), rule_cache.get("result"))
+            knowledge = rule_cache["result"]
         snapshot = _fingerprint({"product": state["decision_facts"], "request": state["user_request"],
                                  "rule_version": RULE_VERSION, "draft": state.get("source_content_sha256"),
                                  "content_type": state["plan"]["content_type"], "target_language": effective_lang,
-                                 "knowledge": state.get("knowledge_result", {})})
+                                 "knowledge": knowledge})
         previous = state.get("content_brief")
         if previous and state.get("content_input_snapshot") == snapshot:
             return {}
@@ -353,9 +366,8 @@ def build_workflow(
         if len(brief.body.encode("utf-16-le")) > 4096 * 2 and brief.content_type != "product_media":
             return {"error": "简报超过 4096 字符，请缩短需求后重新报价。", "required_slots": ["user_request"],
                     "content_brief": {}, "content_input_snapshot": ""}
-        brief = bind_brief(brief, state["decision_facts"], state.get("knowledge_result", {}),
-                           state.get("source_content_sha256"))
-        return {"content_brief": brief.model_dump(mode="json"),
+        brief = bind_brief(brief, state["decision_facts"], knowledge, state.get("source_content_sha256"))
+        return {"content_brief": brief.model_dump(mode="json"), "rule_cache": rule_cache,
                 "content_input_snapshot": snapshot,
                 "conclusion_dependencies": _dependencies(state, "content_brief")}
 
@@ -363,7 +375,7 @@ def build_workflow(
         try:
             return await request_quote(state)
         except ContentBusinessError as exc:
-            if exc.status == 409 and exc.code in {"PRODUCT_FACTS_CHANGED", "HANDOFF_SOURCE_INVALID", "BRIEF_DIGEST_MISMATCH"}:
+            if exc.status == 409 and exc.code in {"PRODUCT_FACTS_CHANGED", "HANDOFF_SOURCE_INVALID", "BRIEF_DIGEST_MISMATCH", "RULE_EVIDENCE_CHANGED"}:
                 return {"error": "商品或原稿无法核对，请刷新后重新选择。", "required_slots": ["product_id"],
                         "business_code": exc.code, "budget_ok": False, "quote": {}, "idempotency_key": "",
                         "confirmation_request": {}, "confirmed_quote": {}, "confirmation": {},
@@ -387,6 +399,7 @@ def build_workflow(
         reference = {
             "facts": brief["facts"], "targetLanguage": brief["target_language"],
             "ruleVersion": brief["rule_version"], "evidenceVersion": brief["evidence_version"],
+            "corpusVersion": brief["corpus_version"], "retrievalSource": brief["retrieval_source"],
             "draftDigest": brief["draft_digest"], "evidence": brief["evidence"],
             "sourceTaskId": state.get("source_task_id"), "sourceRunId": state.get("source_run_id"),
         }
@@ -423,7 +436,7 @@ def build_workflow(
                 or snapshot.get("budgetCurrency") != quote.get("currency")
                 or fact_reference(snapshot.get("product") or {}) != brief["facts"]
                 or any(verified.get(field) != reference[field] for field in
-                       ("ruleVersion", "evidenceVersion", "draftDigest", "targetLanguage", "sourceTaskId", "sourceRunId"))):
+                       ("ruleVersion", "evidenceVersion", "corpusVersion", "retrievalSource", "draftDigest", "targetLanguage", "sourceTaskId", "sourceRunId"))):
             raise ContentBusinessError(409, "PRODUCT_FACTS_CHANGED")
         amount = _quote_amount(quote)
         quote_id = _required_identifier(quote, "quoteId", "id", "quote_id")

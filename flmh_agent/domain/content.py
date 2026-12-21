@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
@@ -9,7 +8,14 @@ from typing import Any
 from flmh_agent.domain.models import ContentBrief
 
 
-RULE_VERSION = "marketing-claims-v1"
+RULE_VERSION = "marketing-claims-v2"
+EVIDENCE_FIELDS = ("id", "documentId", "version", "sourceRef", "text", "kind")
+
+
+def _evidence_digest(values: list[str | None]) -> str:
+    # Match Java String.length() and the length-prefixed quote digest, including supplementary characters.
+    encoded = "".join("|-1:" if value is None else f"|{len(value.encode('utf-16-le')) // 2}:{value}" for value in values)
+    return hashlib.sha256(("-" + encoded).encode()).hexdigest()
 
 
 def fact_reference(product: Mapping[str, Any]) -> dict[str, Any]:
@@ -33,17 +39,24 @@ def traceable(facts: Mapping[str, Any]) -> bool:
 
 def bind_brief(brief: ContentBrief, facts: dict[str, Any], knowledge: Mapping[str, Any],
                source_digest: str | None) -> ContentBrief:
-    evidence = [
-        {key: str(chunk[key]) for key in ("id", "documentId", "sourceRef", "version", "text")}
-        for chunk in knowledge.get("chunks", [])[:20]
-        if all(isinstance(chunk.get(key), str) and chunk[key].strip()
-               for key in ("id", "documentId", "sourceRef", "version", "text"))
-    ]
-    evidence_input = {"corpus": knowledge.get("corpusVersion"), "references": evidence}
-    encoded = json.dumps(evidence_input, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    source = knowledge.get("source") or "BUILTIN_ONLY"
+    corpus = knowledge.get("corpusVersion") or None
+    chunks = knowledge.get("chunks", [])
+    evidence = []
+    for chunk in chunks[:20]:
+        if (not all(isinstance(chunk.get(field), str) and chunk[field].strip() for field in EVIDENCE_FIELDS)
+                or len(chunk["text"].encode("utf-16-le")) > 32768):
+            raise ValueError("rule evidence is incomplete or exceeds the parent limit")
+        if source == "CONFIGURED_HYBRID_RETRIEVAL":
+            if not corpus or chunk["kind"] != "PUBLISHED_PARENT":
+                raise ValueError("published rule parent is missing a stable corpus version")
+        elif source != "LOCAL_CORPUS_FALLBACK" or chunk["kind"] != "LOCAL_CONTEXT":
+            raise ValueError("unknown rule publication source")
+        evidence.append({field: chunk[field] for field in EVIDENCE_FIELDS})
+    version = _evidence_digest([RULE_VERSION, source, corpus, *(item[key] for item in evidence for key in EVIDENCE_FIELDS)])
     return brief.model_copy(update={
-        "facts": facts, "rule_version": RULE_VERSION, "evidence": evidence,
-        "evidence_version": hashlib.sha256(encoded).hexdigest(),
+        "facts": facts, "rule_version": RULE_VERSION, "evidence": evidence, "retrieval_source": source,
+        "corpus_version": corpus, "evidence_version": version,
         "draft_digest": source_digest or hashlib.sha256(brief.body.strip().encode()).hexdigest(),
     })
 

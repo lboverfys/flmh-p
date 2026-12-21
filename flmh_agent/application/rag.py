@@ -91,7 +91,13 @@ async def hybrid_retrieve(
         parent_ids = ranked_parent_ids(reranked, limit)
         parents = await published.get_parents(parent_ids) if parent_ids else []
     by_id = {chunk.chunk_id: chunk for chunk in parents}
-    return [by_id[parent_id] for parent_id in parent_ids if parent_id in by_id]
+    if len(by_id) != len(parent_ids) or set(by_id) != set(parent_ids):
+        raise RuntimeError("published parent snapshot is incomplete")
+    for child in reranked:
+        parent = by_id.get(child.parent_id)
+        if parent and (parent.parent_id or parent.document_id != child.document_id or parent.version != child.version):
+            raise RuntimeError("parent does not belong to the recalled document version")
+    return [by_id[parent_id] for parent_id in parent_ids]
 
 
 class HybridKnowledgeService:
@@ -126,7 +132,7 @@ class HybridKnowledgeService:
             rank_constant=self.rank_constant,
         )
         return {"source": "CONFIGURED_HYBRID_RETRIEVAL", "chunks": [
-            {"id": chunk.chunk_id, "text": chunk.text, "sourceRef": chunk.source_ref,
+            {"id": chunk.chunk_id, "kind": "PUBLISHED_PARENT", "text": chunk.text, "sourceRef": chunk.source_ref,
              "documentId": chunk.document_id, "version": chunk.version} for chunk in chunks
         ]}
 
@@ -267,7 +273,7 @@ class LocalCorpusFallbackKnowledgeService:
     async def retrieve(self, question: str) -> dict:
         chunks = self.search_chunks(question, limit=self.limit)
         return {"source": "LOCAL_CORPUS_FALLBACK", "chunks": [
-            {"id": chunk.chunk_id, "parentId": chunk.parent_id, "text": chunk.text, "score": chunk.score,
+            {"id": chunk.chunk_id, "parentId": chunk.parent_id, "kind": "LOCAL_CONTEXT", "text": chunk.text, "score": chunk.score,
              "sourceRef": chunk.source_ref, "documentId": chunk.document_id, "version": chunk.version}
             for chunk in chunks
         ]}
