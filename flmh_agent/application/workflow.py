@@ -56,6 +56,11 @@ def build_workflow(
                 **media_context["plan"], "summary": "基于明确修订字段重新规划媒体生产；本次字段合并使用本地规则，未调用模型。",
                 "media_options": media_context["updates"], "budget_currency": media_context["budget_currency"], "source": "RULES",
             })
+        elif state.get("handoff_options") and not previous_plan:
+            plan = AgentPlan(summary="沿用成稿商品和转交参数，报价后等待确认。",
+                             queries=[ProductQuery(region=normalized["region"])],
+                             create_content=True, content_type="product_media", source="RULES",
+                             media_options=state["handoff_options"])
         elif keep_plan:
             plan = AgentPlan.model_validate(previous_plan)
         else:

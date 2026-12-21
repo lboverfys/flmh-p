@@ -16,7 +16,7 @@ from langgraph.graph import START
 from flmh_agent.application.workflow import build_workflow, selected_query_region, upgrade_slot_checkpoint
 from flmh_agent.config import Settings
 from flmh_agent.domain.content import ContentBusinessError
-from flmh_agent.domain.models import AgentInput, AgentState, ConfirmationInput, RevisionInput
+from flmh_agent.domain.models import AgentInput, AgentState, ConfirmationInput, MediaHandoff, RevisionInput
 from flmh_agent.domain.media_production import MEDIA_TERMINAL_STATUSES, MediaProductionRequest, explicit_media_options, media_status
 from flmh_agent.domain.planning import explicit_revision_slots, find_budget_currency, language_revision_slots, money_revision_slots
 from flmh_agent.domain.slots import default_language_for_region, normalize_slots
@@ -69,7 +69,7 @@ class AgentApplication:
         async with self._run_scope(run_id, identity):
             return await self._start_locked(run_id, request)
 
-    async def _start_locked(self, run_id: str, request: Mapping[str, Any], *, source: dict[str, str] | None = None) -> dict[str, Any]:
+    async def _start_locked(self, run_id: str, request: Mapping[str, Any], *, source: dict[str, Any] | None = None) -> dict[str, Any]:
         payload = AgentInput.model_validate(request)
         normalize_slots(payload.slot_updates)
         await self.session_directory.reserve(current_identity().user_id, run_id,
@@ -89,10 +89,11 @@ class AgentApplication:
         graph = self._graph(_DisconnectedTools())
         previous = await graph.aget_state(graph_config)
         if previous.values:
-            if previous.values.get("request_fingerprint") != fingerprint:
+            original = previous.values.get("initial_request_fingerprint", previous.values.get("request_fingerprint"))
+            if original != fingerprint:
                 raise RunConflictError("run_id already belongs to a different request")
             return _snapshot_response(run_id, previous)
-        state["request_fingerprint"] = fingerprint
+        state["initial_request_fingerprint"] = state["request_fingerprint"] = fingerprint
         async with self._tool_session() as tools:
             graph = self._graph(tools)
             result = await graph.ainvoke(state, config=graph_config)
@@ -397,8 +398,10 @@ class AgentApplication:
 
     async def handoff_media(self, run_id: str, request: Mapping[str, Any] | None = None, *, identity: UserIdentity | None = None) -> dict[str, Any]:
         self._validate_run_id(run_id)
-        req = dict(request or {})
+        req = MediaHandoff.model_validate(request or {}).model_dump(exclude_none=True)
         user = identity or current_identity()
+        if req.get("new_run_id") == run_id:
+            raise RunConflictError("source and media runs must be different")
         async with self._run_scope(run_id, user, synchronize=False):
             snapshot = await self._graph(_DisconnectedTools()).aget_state(self._config(run_id, trace=False))
             if not snapshot.values:
@@ -448,16 +451,11 @@ class AgentApplication:
             title = str(selected.get("title") or product_id)
             compact_script = re.sub(r"[，,；;。\n]+", " ", raw_script).strip()[:220]
             clean_title = re.sub(r"[，,；;。\n]+", " ", title).strip()
-            image_prompt = re.sub(
-                r"[，,；;。\n]+",
-                " ",
-                str(req.get("image_prompt") or f"{clean_title} 商业棚拍展示图 参考要点 {compact_script}"),
-            ).strip()[:600]
-            video_prompt = re.sub(
-                r"[，,；;。\n]+",
-                " ",
-                str(req.get("video_prompt") or f"围绕 {clean_title} 拍摄短视频展示画面 卖点参考 {compact_script}"),
-            ).strip()[:600]
+            source["handoff_options"] = {
+                "aspect_ratio": aspect_ratio, "duration_seconds": duration,
+                "image_prompt": req.get("image_prompt") or f"{clean_title} 商业棚拍展示图 参考要点 {compact_script}",
+                "video_prompt": req.get("video_prompt") or f"围绕 {clean_title} 拍摄短视频展示画面 卖点参考 {compact_script}",
+            }
             slot_updates: dict[str, Any] = {"product_id": product_id, "region": region, "budget_max": budget_num,
                                             "budget_currency": budget_currency}
             slot_updates.update(product_currency=selected.get("currency"), product_max_price=slots.get("product_max_price"))
@@ -468,13 +466,11 @@ class AgentApplication:
                 or default_language_for_region(region, self.settings.agent_region_language_map_json,
                                                self.settings.agent_default_language)
             )
-            new_run_id = str(req.get("new_run_id") or uuid4())
-            media_user_request = (
-                f"为{region}商品 {product_id} 制作图片和视频，"
-                f"图片提示词：{image_prompt}，视频提示词：{video_prompt}，"
-                f"比例：{aspect_ratio}，时长：{duration}秒"
-                + (f"，创作预算{budget_num:g}" if budget_num is not None else "")
-            )
+            intent = _request_fingerprint({"owner": user.user_id, **source, "slots": slot_updates,
+                                           "parameters": {k: v for k, v in req.items() if k != "new_run_id"}})
+            source["handoff_fingerprint"] = intent
+            new_run_id = req.get("new_run_id") or f"media-{intent}"
+            media_user_request = f"为{region}商品 {product_id} 按已核对的成稿制作图片和视频"
         self._validate_run_id(new_run_id)
         async with self._run_scope(new_run_id, user):
             return await self._start_locked(new_run_id, {"user_request": media_user_request, "slot_updates": slot_updates}, source=source)

@@ -192,6 +192,14 @@ class AgentStartRequest(AgentInput):
     run_id: str | None = Field(default=None, max_length=128)
 
 
+class MediaHandoff(MediaOptions):
+    new_run_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+    product_id: str | None = Field(default=None, min_length=1, max_length=96)
+    target_language: str | None = None
+    budget_max: SlotAmount | None = None
+    budget_currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
+
+
 class TextToSqlInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -260,6 +268,9 @@ class AgentState(TypedDict, total=False):
     bi_result: dict[str, Any]
     confirmation_request: dict[str, Any]
     request_fingerprint: str
+    initial_request_fingerprint: str
+    handoff_options: dict[str, Any]
+    handoff_fingerprint: str
     required_slots: list[str]
     business_code: str
     revision: int
