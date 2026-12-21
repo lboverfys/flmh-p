@@ -6,6 +6,7 @@ import hashlib
 import json
 from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import datetime, timezone
 from uuid import uuid4
 from typing import Any, Callable
 
@@ -14,6 +15,7 @@ from langgraph.graph import START
 
 from flmh_agent.application.workflow import build_workflow, selected_query_region, upgrade_slot_checkpoint
 from flmh_agent.config import Settings
+from flmh_agent.domain.content import ContentBusinessError
 from flmh_agent.domain.models import AgentInput, AgentState, ConfirmationInput, RevisionInput
 from flmh_agent.domain.media_production import MEDIA_TERMINAL_STATUSES, MediaProductionRequest, explicit_media_options, media_status
 from flmh_agent.domain.planning import explicit_revision_slots, find_budget_currency, language_revision_slots, money_revision_slots
@@ -73,6 +75,7 @@ class AgentApplication:
         await self.session_directory.reserve(current_identity().user_id, run_id,
                                              " ".join(payload.user_request.split())[:80])
         state: AgentState = {
+            "run_id": run_id,
             "user_request": payload.user_request,
             "slot_updates": payload.slot_updates,
             "revision": 0,
@@ -111,13 +114,20 @@ class AgentApplication:
         previous = await graph.aget_state(graph_config)
         if not previous.values:
             raise RunNotFoundError("run_id does not exist")
-        if previous.values.get("quote", {}).get("quoteId") != decision.quote_id:
+        quote = previous.values.get("quote") or {}
+        scope = {"runId": run_id, "revision": decision.expected_revision}
+        if (decision.expected_revision is None or previous.values.get("revision") != decision.expected_revision
+                or previous.values.get("run_id") != run_id or quote.get("scope") != scope
+                or not previous.values.get("budget_ok") or previous.values.get("required_slots")
+                or quote.get("quoteId") != decision.quote_id):
             raise RunConflictError("confirmation refers to a stale or different quote")
         current = previous.values.get("confirmation", {}).get("confirmed")
         if "request_confirmation" not in previous.next:
             if current is decision.confirmed and not previous.next:
                 return _response(run_id, previous.values)
             raise RunConflictError("run is not waiting for this confirmation")
+        if decision.confirmed and not _valid_pending_quote(previous.values, run_id):
+            raise RunConflictError("quote expired or stale; obtain a new quote")
         async with self._tool_session() as tools:
             graph = self._graph(tools)
             result = await graph.ainvoke(
@@ -266,10 +276,11 @@ class AgentApplication:
                 if currency and "budget_currency" not in updates:
                     updates["budget_currency"] = currency
                     overrides["budget_currency"] = currency
-            if (not contextual_media_edit and user_request == values["user_request"]
+            needs_requote = bool(values.get("quote")) and not _valid_pending_quote(values, run_id)
+            if (not needs_requote and not contextual_media_edit and user_request == values["user_request"]
                     and overrides == values.get("slot_overrides", {}) and currency == values.get("budget_currency_override")):
                 return _snapshot_response(run_id, previous)
-            state = {"user_request": user_request, "slot_updates": updates, "budget_currency_override": currency,
+            state = {"run_id": run_id, "user_request": user_request, "slot_updates": updates, "budget_currency_override": currency,
                      "revision": revision.expected_revision + 1}
             fingerprint_input = {"user_request": user_request, "slot_updates": overrides}
             if currency:
@@ -321,6 +332,15 @@ class AgentApplication:
                 else:
                     state.update({"media_revision_context": {}, "media_origin_run": {}})
                 state["request_fingerprint"] = _request_fingerprint(fingerprint_input)
+                if not media and (values.get("quote") or "create_quote" in previous.next):
+                    scope = {"runId": run_id, "revision": revision.expected_revision}
+                    quote = values.get("quote", {})
+                    if quote and quote.get("scope") != scope:
+                        raise RunConflictError("legacy quote has no verified run binding; start a new run")
+                    closed = await tools.invalidate_quote(scope, quote.get("quoteId"))
+                    if closed.get("status") != "CANCELLED":
+                        raise RuntimeError("previous quote was not invalidated")
+                state.update(quote={}, confirmation_request={}, budget_ok=False, confirmation={}, idempotency_key="")
                 graph = self._graph(tools)
                 await graph.aupdate_state(graph_config, state, as_node=START)
                 result = await graph.ainvoke(None, config=graph_config)
@@ -484,6 +504,11 @@ class AgentApplication:
                 original = None
                 try:
                     yield record
+                except ContentBusinessError as failure:
+                    original = failure
+                    if failure.status == 409:
+                        raise RunConflictError(failure.code) from failure
+                    raise
                 except SessionNotFoundError as failure:
                     original = failure
                     raise RunNotFoundError("session does not exist") from failure
@@ -538,7 +563,10 @@ class _DisconnectedTools:
     async def create_quote(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         raise RuntimeError("state lookup does not use the content tools")
 
-    async def confirm_quote(self, quote_id: str) -> Mapping[str, Any]:
+    async def confirm_quote(self, quote_id: str, *, scope: Mapping[str, Any]) -> Mapping[str, Any]:
+        raise RuntimeError("state lookup does not use the content tools")
+
+    async def invalidate_quote(self, scope: Mapping[str, Any], quote_id: str | None) -> Mapping[str, Any]:
         raise RuntimeError("state lookup does not use the content tools")
 
     async def submit_task(self, request: Mapping[str, Any], idempotency_key: str) -> Mapping[str, Any]:
@@ -637,8 +665,11 @@ class _LazyToolSession:
     async def create_quote(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         return await (await self._connected()).create_quote(request)
 
-    async def confirm_quote(self, quote_id: str) -> Mapping[str, Any]:
-        return await (await self._connected()).confirm_quote(quote_id)
+    async def confirm_quote(self, quote_id: str, *, scope: Mapping[str, Any]) -> Mapping[str, Any]:
+        return await (await self._connected()).confirm_quote(quote_id, scope=scope)
+
+    async def invalidate_quote(self, scope: Mapping[str, Any], quote_id: str | None) -> Mapping[str, Any]:
+        return await (await self._connected()).invalidate_quote(scope, quote_id)
 
     async def submit_task(self, request: Mapping[str, Any], idempotency_key: str) -> Mapping[str, Any]:
         return await (await self._connected()).submit_task(request, idempotency_key)
@@ -744,10 +775,27 @@ def _validate_session_version(value: int) -> None:
         raise ValueError("session version must be a positive integer")
 
 
+def _valid_pending_quote(values: Mapping[str, Any], run_id: str) -> bool:
+    quote = values.get("quote") or {}
+    if (not values.get("budget_ok") or quote.get("status") != "PENDING_CONFIRMATION"
+            or quote.get("scope") != {"runId": run_id, "revision": values.get("revision")}
+            or quote.get("quoteId") != values.get("confirmation_request", {}).get("quoteId")
+            or not isinstance(quote.get("expiresAt"), str)):
+        return False
+    try:
+        expiry = datetime.fromisoformat(quote["expiresAt"])
+    except ValueError:
+        return False
+    return expiry.tzinfo is not None and expiry > datetime.now(timezone.utc)
+
+
 def _snapshot_response(run_id: str, snapshot: Any) -> dict[str, Any]:
     response = _response(run_id, snapshot.values)
     if snapshot.next:
         interrupted = "request_confirmation" in snapshot.next
         response["status"] = "awaiting_confirmation" if interrupted else "retryable"
         response["confirmationRequest"] = snapshot.values.get("confirmation_request") if interrupted else None
+        if interrupted and not _valid_pending_quote(snapshot.values, run_id):
+            response.update(status="needs_input", requiredSlots=["quote"], quote={}, confirmationRequest=None,
+                            error="报价已过期或缺少修订信息，请重新报价。无法核对归属的历史运行需重新发起。")
     return response

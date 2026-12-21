@@ -202,6 +202,7 @@ class ConfirmationInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     confirmed: StrictBool
+    expected_revision: int | None = Field(default=None, strict=True, ge=0)
     quote_id: str = Field(min_length=1, max_length=128)
 
 
@@ -221,6 +222,7 @@ class RevisionInput(BaseModel):
 
 
 class AgentState(TypedDict, total=False):
+    run_id: str
     source_run_id: str
     source_task_id: str
     source_content_sha256: str

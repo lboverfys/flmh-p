@@ -34,6 +34,8 @@ class JavaGatewayClient:
         }
         if request.get("target_language"):
             payload["targetLanguage"] = request["target_language"]
+        if request.get("scope") is not None:
+            payload["scope"] = request["scope"]
         if request.get("budget_currency"):
             payload["budgetCurrency"] = request["budget_currency"]
         return await self._request("POST", "/api/v1/content/quotes", json=payload)
@@ -92,9 +94,12 @@ class JavaGatewayClient:
             params["category"] = category
         return await self._request("GET", "/api/v1/creators/search", params=params)
 
-    async def confirm_quote(self, quote_id: str) -> dict[str, Any]:
+    async def invalidate_quote(self, scope: Mapping[str, Any], quote_id: str | None) -> dict[str, Any]:
+        return await self._request("POST", "/api/v1/content/quotes/invalidate", json={"scope": scope, "quoteId": quote_id})
+
+    async def confirm_quote(self, quote_id: str, *, scope: Mapping[str, Any]) -> dict[str, Any]:
         response = await self._request(
-            "POST", f"/api/v1/content/quotes/{quote(quote_id, safe='')}/confirm", json={"confirmed": True}
+            "POST", f"/api/v1/content/quotes/{quote(quote_id, safe='')}/confirm", json={"confirmed": True, "scope": scope}
         )
         return {**response, "confirmed": response.get("status") == "CONFIRMED"}
 
@@ -120,6 +125,8 @@ class JavaGatewayClient:
                    "durationSeconds": request["duration_seconds"], "budgetMax": request["budget_max"]}
         if request.get("target_language"):
             payload["targetLanguage"] = request["target_language"]
+        if request.get("scope") is not None:
+            payload["scope"] = request["scope"]
         if request.get("budget_currency"):
             payload["budgetCurrency"] = request["budget_currency"]
         if request.get("origin_run_id"):

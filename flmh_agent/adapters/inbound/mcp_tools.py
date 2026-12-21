@@ -104,6 +104,7 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         brief: str,
         budget_max: float | None = None,
         target_language: str | None = None,
+        scope: dict[str, Any] | None = None,
         budget_currency: Annotated[str | None, Field(pattern=r"^[A-Z]{3}$")] = None,
     ) -> dict[str, Any]:
         """Create a content quote. It does not submit a production task."""
@@ -115,6 +116,8 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         }
         if target_language:
             payload["target_language"] = target_language
+        if scope is not None:
+            payload["scope"] = scope
         if budget_currency:
             payload["budget_currency"] = budget_currency
         return await _content_result(gateway.create_quote(payload))
@@ -134,11 +137,16 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         return await gateway.get_product_detail(product_id)
 
     @server.tool(name="content_quote_confirm")
-    async def content_quote_confirm(quote_id: str, confirmed: StrictBool) -> dict[str, Any]:
+    async def content_quote_confirm(quote_id: str, confirmed: StrictBool, scope: dict[str, Any]) -> dict[str, Any]:
         """Record explicit confirmation for a quoted content task."""
         if confirmed is not True:
             raise ValueError("confirmed must be explicitly true")
-        return await _content_result(gateway.confirm_quote(quote_id))
+        return await _content_result(gateway.confirm_quote(quote_id, scope=scope))
+
+    @server.tool(name="content_quote_invalidate")
+    async def content_quote_invalidate(scope: dict[str, Any], quote_id: str | None = None) -> dict[str, Any]:
+        """Close the authenticated user's pending quote revision before editing or rejecting it."""
+        return await _content_result(gateway.invalidate_quote(scope, quote_id))
 
     @server.tool(name="product_daily_statistics")
     async def product_daily_statistics(
@@ -190,6 +198,7 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         aspect_ratio: Annotated[str, Field(pattern=r"^(1:1|3:4|4:3|9:16|16:9)$")],
         duration_seconds: Annotated[int, Field(strict=True, ge=2, le=15)],
         budget_max: Annotated[float, Field(ge=0, allow_inf_nan=False)],
+        scope: dict[str, Any] | None = None,
         budget_currency: Annotated[str | None, Field(pattern=r"^[A-Z]{3}$")] = None,
         origin_run_id: Annotated[str | None, Field(min_length=1, max_length=96)] = None,
         target_language: Annotated[str | None, Field(pattern=r"^[a-z]{2}(?:-[A-Z]{2})?$")] = None,
@@ -201,6 +210,7 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
             "budget_max": budget_max, "origin_run_id": origin_run_id,
             **({"target_language": target_language} if target_language else {}),
             **({"budget_currency": budget_currency} if budget_currency else {}),
+            **({"scope": scope} if scope is not None else {}),
         }))
 
     @server.tool(name="media_production_submit")

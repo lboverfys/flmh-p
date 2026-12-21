@@ -342,7 +342,8 @@ def build_workflow(
         product = state["selected_product"]
         media_request = {}
         budget_currency = state["plan"].get("budget_currency")
-        currency_input = {"budget_currency": budget_currency} if budget_currency else {}
+        scope = {"runId": state["run_id"], "revision": state["revision"]}
+        quote_context = {"scope": scope, **({"budget_currency": budget_currency} if budget_currency else {})}
         if state["plan"]["content_type"] == "product_media":
             specification = _media_specification(state)
             if any(len(specification[name]) > 2000 for name in ("image_prompt", "video_prompt")):
@@ -353,7 +354,7 @@ def build_workflow(
             origin = state.get("media_origin_run")
             if origin:
                 media_request["origin_run_id"] = origin["runId"]
-            quote = await tools.create_media_quote({**media_request, **currency_input})
+            quote = await tools.create_media_quote({**media_request, **quote_context})
             if origin:
                 _validate_media_revision_quote(quote, origin, media_request)
         else:
@@ -365,7 +366,9 @@ def build_workflow(
             }
             if state["content_brief"].get("target_language"):
                 quote_req["target_language"] = state["content_brief"]["target_language"]
-            quote = await tools.create_quote({**quote_req, **currency_input})
+            quote = await tools.create_quote({**quote_req, **quote_context})
+        if quote.get("scope") != scope or quote.get("status") != "PENDING_CONFIRMATION" or not quote.get("expiresAt"):
+            raise ContentBusinessError(409, "QUOTE_REVISION_CONFLICT")
         amount = _quote_amount(quote)
         quote_id = _required_identifier(quote, "quoteId", "id", "quote_id")
         budget = state["plan"]["budget_max"]
@@ -378,6 +381,7 @@ def build_workflow(
             raise ContentBusinessError(422, "BUDGET_EXCEEDED")
         prompt = {
             "kind": "budget_confirmation",
+            "revision": scope["revision"],
             "quoteId": quote_id,
             "quote": dict(quote),
             "product": state["selected_product"],
@@ -397,17 +401,25 @@ def build_workflow(
             "conclusion_dependencies": dependencies,
         }
 
-    def request_confirmation(state: AgentState) -> dict[str, Any]:
+    async def request_confirmation(state: AgentState) -> dict[str, Any]:
         prompt = state["confirmation_request"]
         decision = interrupt(prompt)
         confirmed = isinstance(decision, dict) and decision.get("confirmed") is True
-        return {"confirmation": {"confirmed": confirmed}, "confirmation_request": prompt,
+        if not confirmed:
+            closed = await tools.invalidate_quote({"runId": state["run_id"], "revision": state["revision"]}, prompt["quoteId"])
+            if closed.get("status") != "CANCELLED":
+                raise RuntimeError("quote rejection was not persisted")
+        return {"confirmation": {"confirmed": confirmed}, "confirmation_request": prompt if confirmed else {},
+                **({"quote": {**state["quote"], "status": "CANCELLED"}, "idempotency_key": ""} if not confirmed else {}),
                 "conclusion_dependencies": _dependencies(state, "confirmation")}
 
     async def confirm_quote(state: AgentState) -> dict[str, Any]:
         quote_id = _required_identifier(state["quote"], "quoteId", "id", "quote_id")
-        response = await tools.confirm_quote(quote_id)
-        if response.get("confirmed") is not True:
+        scope = {"runId": state["run_id"], "revision": state["revision"]}
+        if state["quote"].get("scope") != scope or not state.get("budget_ok"):
+            raise ContentBusinessError(409, "QUOTE_REVISION_CONFLICT")
+        response = await tools.confirm_quote(quote_id, scope=scope)
+        if response.get("confirmed") is not True or response.get("quoteId") != quote_id or response.get("scope") != scope:
             raise RuntimeError("content service did not confirm the quote")
         return {"confirmed_quote": dict(response), "conclusion_dependencies": _dependencies(state, "confirmed_quote")}
 

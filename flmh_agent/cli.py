@@ -22,7 +22,8 @@ async def run_request(user_request: str, *, confirm: bool | None = None, run_id:
         print(json.dumps(result["confirmationRequest"], ensure_ascii=False, indent=2))
         approved = confirm if confirm is not None else input("确认报价并创建内容任务？输入 y 确认：").strip().lower() == "y"
         identity = await runtime.identity_verifier.authenticate(authorization)
-        return await runtime.agent.confirm(identifier, {"confirmed": approved, "quote_id": result["confirmationRequest"]["quoteId"]}, identity=identity)
+        return await runtime.agent.confirm(identifier, {"confirmed": approved, "expected_revision": result["revision"],
+                                                        "quote_id": result["confirmationRequest"]["quoteId"]}, identity=identity)
 
 
 def main() -> None:

@@ -16,7 +16,7 @@ from flmh_agent.domain.identity import UserIdentity, current_identity
 
 REQUIRED_TOOLS = {
     "product_ranking", "product_creator_observations",
-    "product_search", "product_history", "product_detail", "content_quote_create", "content_quote_confirm", "content_task_submit", "content_task_get",
+    "product_search", "product_history", "product_detail", "content_quote_create", "content_quote_confirm", "content_quote_invalidate", "content_task_submit", "content_task_get",
 }
 
 
@@ -100,8 +100,11 @@ class McpProductContentAdapter:
     async def create_quote(self, request: dict[str, Any]) -> dict[str, Any]:
         return await self._call("content_quote_create", request)
 
-    async def confirm_quote(self, quote_id: str) -> dict[str, Any]:
-        return await self._call("content_quote_confirm", {"quote_id": quote_id, "confirmed": True})
+    async def confirm_quote(self, quote_id: str, *, scope: dict[str, Any]) -> dict[str, Any]:
+        return await self._call("content_quote_confirm", {"quote_id": quote_id, "confirmed": True, "scope": scope})
+
+    async def invalidate_quote(self, scope: dict[str, Any], quote_id: str | None) -> dict[str, Any]:
+        return await self._call("content_quote_invalidate", {"scope": scope, "quote_id": quote_id})
 
     async def submit_task(self, request: dict[str, Any], idempotency_key: str) -> dict[str, Any]:
         return await self._call("content_task_submit", {**request, "idempotency_key": idempotency_key})
