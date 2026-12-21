@@ -13,10 +13,26 @@ RULE_VERSION = "marketing-claims-v2"
 EVIDENCE_LIMITS = {"id": 256, "documentId": 256, "version": 128, "sourceRef": 2048, "text": 16384, "kind": 32}
 
 
+_TASK_STAGES = {"QUEUED": 0, "SUBMITTING": 1, "SUBMISSION_UNKNOWN": 2, "VERIFYING_CONTENT": 3,
+                "SUCCEEDED": 4, "CONTENT_BLOCKED": 4, "FAILED": 4}
+
+
 def matches_text_task(state: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
     submitted = state.get("content_task") or {}
     confirmed = state.get("confirmed_quote") or {}
     brief = state.get("content_brief") or {}
+    previous = state.get("task_status") or submitted
+    attempt = current.get("attempt")
+    status = current.get("status")
+    if type(attempt) is not int or attempt < 0 or not isinstance(status, str) or status not in _TASK_STAGES:
+        return False
+    if "attempt" in previous:
+        last = previous["attempt"]
+        before = previous.get("status")
+        if type(last) is not int or attempt < last or not isinstance(before, str) or before not in _TASK_STAGES:
+            return False
+        if last == attempt and before != status and _TASK_STAGES[before] >= _TASK_STAGES[status]:
+            return False
     return bool(submitted.get("taskId") and current.get("taskId") == submitted["taskId"]
                 and submitted.get("quoteId") and current.get("quoteId") == submitted["quoteId"] == confirmed.get("quoteId")
                 and current.get("productId") and current["productId"] == (state.get("selected_product") or {}).get("id")

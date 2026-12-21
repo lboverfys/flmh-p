@@ -18,7 +18,9 @@ from flmh_agent.config import Settings
 from flmh_agent.domain.content import ContentBusinessError, approved_draft_digest, matches_text_task
 from flmh_agent.domain.market import choose_market_product
 from flmh_agent.domain.models import AgentInput, AgentState, ConfirmationInput, MediaHandoff, RevisionInput
-from flmh_agent.domain.media_production import MEDIA_TERMINAL_STATUSES, MediaProductionRequest, explicit_media_options, media_status
+from flmh_agent.domain.media_production import (
+    MEDIA_TERMINAL_STATUSES, MediaProductionRequest, explicit_media_options, matches_media_run, media_status,
+)
 from flmh_agent.domain.planning import explicit_revision_slots, find_budget_currency, revision_fields
 from flmh_agent.domain.slots import default_language_for_region, normalize_slots, slot_patch
 from flmh_agent.domain.identity import UserIdentity, bind_identity, current_identity, run_resource_key
@@ -283,6 +285,8 @@ class AgentApplication:
                 raise RunConflictError("revision changed; reload the current run before editing")
             values = upgrade_slot_checkpoint(previous.values)
             media = values.get("media_run")
+            if media and (previous.next or _checkpoint_gap(run_id, previous)):
+                raise RunConflictError("请先核实原媒体运行与报价")
             if values.get("content_task") or values.get("task_status") or (not media and (
                 values.get("confirmed_quote") or values.get("confirmation", {}).get("confirmed") is True
                 or set(previous.next).intersection({"confirm_quote", "submit_content_task", "submit_media_run"})
@@ -365,7 +369,12 @@ class AgentApplication:
                         base_slots = {**values["slot_values"], "region": selected_query_region(values)}
                     base_request.pop("origin_run_id", None)
                     if origin:
+                        saved_origin = origin
                         origin = media_status(await tools.get_media_run(origin["runId"]), origin["runId"])
+                        if (media and not matches_media_run(values, origin)
+                                or not saved_origin.get("inputFingerprint") or not saved_origin.get("quoteId")
+                                or any(origin.get(key) != saved_origin[key] for key in ("inputFingerprint", "quoteId"))):
+                            raise RunConflictError("原媒体运行与已保存的报价或输入不符")
                         if origin["status"] == "SUBMISSION_UNKNOWN" or any(
                             node.get("status") == "SUBMISSION_UNKNOWN" for node in origin.get("nodes", [])
                         ):
@@ -405,14 +414,15 @@ class AgentApplication:
                     closed = await tools.invalidate_quote(scope, quote.get("quoteId"))
                     if closed.get("status") != "CANCELLED":
                         raise RuntimeError("previous quote was not invalidated")
-                state.update(quote={}, confirmation_request={}, budget_ok=False, confirmation={}, idempotency_key="")
+                state.update(quote={}, confirmation_request={}, budget_ok=False, confirmation={}, confirmed_quote={},
+                             idempotency_key="", media_run={}, media_status={}, read_incomplete=False, query_failures={})
                 graph = self._graph(tools)
                 await graph.aupdate_state(graph_config, state, as_node=START)
                 result = await graph.ainvoke(None, config=graph_config, **self._production_checkpoint_options())
             return _response(run_id, result)
 
     async def _refresh_task(self, run_id: str, snapshot: Any) -> dict[str, Any]:
-        if snapshot.next:
+        if snapshot.next or _checkpoint_gap(run_id, snapshot):
             return _snapshot_response(run_id, snapshot)
         media = snapshot.values.get("media_run")
         if media:
@@ -420,15 +430,16 @@ class AgentApplication:
                 return _snapshot_response(run_id, snapshot)
             async with self._tool_session() as tools:
                 current = media_status(await tools.get_media_run(media["runId"]), media["runId"])
-                return await self._save_media_status(run_id, tools, current)
+                return await self._save_media_status(run_id, tools, snapshot.values, current)
         task = snapshot.values.get("content_task") or {}
         status = snapshot.values.get("task_status", {}).get("status")
-        if (not task or status in {"FAILED", "CANCELLED", "CONTENT_BLOCKED"}
+        if (not task or status in {"CANCELLED", "CONTENT_BLOCKED"}
+                or status == "FAILED" and not _can_retry_task(snapshot.values["task_status"])
                 or status == "SUCCEEDED" and snapshot.values["task_status"].get("submissionStatus")):
             return _snapshot_response(run_id, snapshot)
         task_id = task["taskId"]
         async with self._tool_session() as tools:
-            return await self._save_task_status(run_id, tools, task_id, await tools.get_task(task_id))
+            return await self._save_task_status(run_id, tools, snapshot.values, await tools.get_task(task_id))
 
     async def text_action(self, run_id: str, action: str, *, expected_attempt: int | None = None,
                           identity: UserIdentity | None = None) -> dict[str, Any]:
@@ -440,7 +451,7 @@ class AgentApplication:
             task = snapshot.values.get("content_task") or {}
             current = snapshot.values.get("task_status") or task
             task_id = task.get("taskId")
-            if (snapshot.next or not task_id or current.get("taskId") != task_id
+            if (snapshot.next or _checkpoint_gap(run_id, snapshot) or not task_id or not matches_text_task(snapshot.values, current)
                     or snapshot.values.get("media_run") or not task.get("quoteId")
                     or current.get("quoteId") != task["quoteId"]
                     or snapshot.values.get("confirmed_quote", {}).get("quoteId") != task["quoteId"]
@@ -453,12 +464,14 @@ class AgentApplication:
                     updated = await tools.retry_task(task_id, current["requestFingerprint"], current["attempt"])
                 else:
                     raise RunConflictError("only a verified non-acceptance of the current attempt can be retried")
-                return await self._save_task_status(run_id, tools, task_id, updated)
+                return await self._save_task_status(run_id, tools, snapshot.values, updated)
 
-    async def _save_task_status(self, run_id: str, tools: ProductContentPort, task_id: str,
+    async def _save_task_status(self, run_id: str, tools: ProductContentPort, state: Mapping[str, Any],
                                 current: Mapping[str, Any]) -> dict[str, Any]:
-        if current.get("taskId") != task_id:
+        if not matches_text_task(state, current):
             raise RunConflictError("content task response does not match the original submission")
+        if current == state.get("task_status"):
+            return _response(run_id, state)
         graph = self._graph(tools)
         config = self._config(run_id, trace=False)
         await graph.aupdate_state(config, {"task_status": dict(current)}, as_node="read_task_status")
@@ -471,16 +484,16 @@ class AgentApplication:
             if not snapshot.values:
                 raise RunNotFoundError("run_id does not exist")
             media = snapshot.values.get("media_run")
-            if (snapshot.next or not media or not media.get("quoteId")
+            if (snapshot.next or _checkpoint_gap(run_id, snapshot) or not media or not media.get("quoteId")
                     or snapshot.values.get("confirmed_quote", {}).get("quoteId") != media["quoteId"]
                     or snapshot.values.get("confirmation", {}).get("confirmed") is not True):
                 raise RunConflictError("a confirmed media run must finish its current Agent step first")
             async with self._tool_session() as tools:
                 current = media_status(await tools.get_media_run(media["runId"]), media["runId"])
-                if current.get("quoteId") != media["quoteId"] or current.get("inputFingerprint") != media.get("inputFingerprint"):
+                if not matches_media_run(snapshot.values, current):
                     raise RunConflictError("媒体回执与原报价不一致，请先核实")
                 if current["status"] in MEDIA_TERMINAL_STATUSES:
-                    return await self._save_media_status(run_id, tools, current)
+                    return await self._save_media_status(run_id, tools, snapshot.values, current)
                 if verify:
                     storage_only = any(node.get("status") in {"GENERATED", "VIDEO_GENERATED"}
                                        for node in current.get("nodes", []))
@@ -491,13 +504,18 @@ class AgentApplication:
                     if current["status"] == "SUBMISSION_UNKNOWN":
                         raise RunConflictError("submission outcome is unknown; verify before advancing")
                     result = await tools.advance_media_run(media["runId"])
-                return await self._save_media_status(run_id, tools, media_status(result, media["runId"]))
+                return await self._save_media_status(run_id, tools, snapshot.values, media_status(result, media["runId"]))
 
-    async def _save_media_status(self, run_id: str, tools: ProductContentPort, current: dict[str, Any]) -> dict[str, Any]:
+    async def _save_media_status(self, run_id: str, tools: ProductContentPort, state: Mapping[str, Any],
+                                 current: dict[str, Any]) -> dict[str, Any]:
+        if not matches_media_run(state, current):
+            raise RunConflictError("媒体回执与原报价或节点不符，请先核实")
+        if current == state.get("media_status"):
+            return _response(run_id, state)
         graph = self._graph(tools)
         config = self._config(run_id, trace=False)
         await graph.aupdate_state(config, {"media_status": current}, as_node="read_media_status")
-        return _response(run_id, await graph.ainvoke(None, config))
+        return _response(run_id, await graph.ainvoke(None, config, **self._production_checkpoint_options()))
 
     async def handoff_media(self, run_id: str, request: Mapping[str, Any] | None = None, *, identity: UserIdentity | None = None) -> dict[str, Any]:
         self._validate_run_id(run_id)
@@ -514,7 +532,7 @@ class AgentApplication:
             final = values.get("task_status") or task
             task_id = task.get("taskId")
             digest = _handoff_digest(run_id, values, final)
-            if snapshot.next or not digest:
+            if snapshot.next or _checkpoint_gap(run_id, snapshot) or not digest:
                 raise RunConflictError("请先刷新原任务，仅可转交已通过本次核验的稿件")
             async with self._tool_session() as tools:
                 current = await tools.get_task(task_id)
@@ -960,6 +978,12 @@ def _validate_session_version(value: int) -> None:
 def _checkpoint_gap(run_id: str, snapshot: Any) -> str | None:
     state = snapshot.values
     pending = set(snapshot.next)
+    text = state.get("content_task") or {}
+    media = state.get("media_run") or {}
+    if text or state.get("task_status"):
+        pending.add("read_task_status")
+    if media or state.get("media_status"):
+        pending.add("read_media_status")
     if not pending and not state.get("query_failures"):
         return None
     if (state.get("run_id") != run_id or type(state.get("revision")) is not int
@@ -993,6 +1017,9 @@ def _checkpoint_gap(run_id: str, snapshot: Any) -> str | None:
             or (frozen.get("reference") or {}).get("targetLanguage") != brief["target_language"]
             or plan.get("content_type") == "product_media" and not quote.get("inputFingerprint")):
         return "quote"
+    if (text or media) and pending.intersection({"request_confirmation", "create_quote", "confirm_quote",
+                                                "submit_content_task", "submit_media_run"}):
+        return "quote"
     if "request_confirmation" in pending:
         return None
     if state.get("confirmation", {}).get("confirmed") is not True:
@@ -1000,11 +1027,17 @@ def _checkpoint_gap(run_id: str, snapshot: Any) -> str | None:
     if "confirm_quote" not in pending:
         confirmed = state.get("confirmed_quote") or {}
         if (confirmed.get("confirmed") is not True or confirmed.get("quoteId") != quote["quoteId"]
-                or confirmed.get("scope") != scope or (confirmed.get("snapshot") or {}).get("inputDigest") != frozen["inputDigest"]):
+                or confirmed.get("status") not in {"CONFIRMED", "CONSUMED"} or confirmed.get("scope") != scope
+                or (confirmed.get("snapshot") or {}).get("inputDigest") != frozen["inputDigest"]):
             return "quote"
-    if ("read_task_status" in pending and not state.get("content_task", {}).get("taskId")
-            or "read_media_status" in pending and not state.get("media_run", {}).get("runId")):
-        return "quote"
+    if "read_task_status" in pending:
+        if (plan.get("content_type") != "product_script" or not text.get("taskId") or text.get("quoteId") != quote["quoteId"]
+                or "read_task_status" not in snapshot.next and not matches_text_task(state, state.get("task_status") or {})):
+            return "quote"
+    if "read_media_status" in pending:
+        if (plan.get("content_type") != "product_media" or not media.get("runId") or media.get("quoteId") != quote["quoteId"]
+                or "read_media_status" not in snapshot.next and not matches_media_run(state, state.get("media_status") or {})):
+            return "quote"
     return None
 
 
@@ -1027,7 +1060,8 @@ def _snapshot_response(run_id: str, snapshot: Any) -> dict[str, Any]:
     response = _response(run_id, snapshot.values)
     if missing := _checkpoint_gap(run_id, snapshot):
         return {**response, "status": "needs_input", "requiredSlots": [missing],
-                "quote": {}, "confirmationRequest": None, "handoffAllowed": False,
+                "quote": {}, "confirmationRequest": None, "handoffAllowed": False, "taskRetryable": False,
+                "contentTask": {}, "taskStatus": {}, "mediaRun": {}, "mediaStatus": {}, "summary": "",
                 "error": "历史运行的关键信息缺失或不符，请补充输入并重新发起。已有提交需先核实原报价。"}
     if snapshot.next:
         interrupted = "request_confirmation" in snapshot.next

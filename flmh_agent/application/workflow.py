@@ -15,8 +15,10 @@ from pydantic import ValidationError
 
 from flmh_agent.config import Settings
 from flmh_agent.application.read_execution import ReadBudget, ReadFailure, failure_kind, repair_binding
-from flmh_agent.domain.content import RULE_VERSION, ContentBusinessError, bind_brief, build_content_request, fact_reference, traceable
-from flmh_agent.domain.media_production import MediaOptions, MediaProductionRequest, media_status, summarize_media
+from flmh_agent.domain.content import (
+    RULE_VERSION, ContentBusinessError, bind_brief, build_content_request, fact_reference, matches_text_task, traceable,
+)
+from flmh_agent.domain.media_production import MediaOptions, MediaProductionRequest, matches_media_run, media_status, summarize_media
 from flmh_agent.domain.models import AgentPlan, AgentState, ContentBrief, ProductQuery, ReadDecision
 from flmh_agent.domain.routing import execution_route, next_read
 from flmh_agent.domain.planning import (
@@ -833,11 +835,7 @@ def build_workflow(
     async def read_task_status(state: AgentState) -> dict[str, Any]:
         task_id = _required_identifier(state["content_task"], "taskId", "id", "task_id")
         current = dict(await tools.get_task(task_id))
-        if (current.get("taskId") != task_id or current.get("quoteId") != state["confirmed_quote"]["quoteId"]
-                or current.get("productId") != state["selected_product"]["id"]
-                or current.get("contentType") != state["plan"]["content_type"]
-                or current.get("brief") != state["content_brief"]["body"].strip()
-                or current.get("targetLanguage") != state["content_brief"]["target_language"]):
+        if not matches_text_task(state, current):
             raise ContentBusinessError(409, "QUOTE_RECEIPT_UNVERIFIED")
         return {"task_status": current, "conclusion_dependencies": _dependencies(state, "task_status"),
                 **({"content_task": current} if not state["content_task"].get("status") else {})}
@@ -862,8 +860,7 @@ def build_workflow(
     async def read_media_status(state: AgentState) -> dict[str, Any]:
         run_id = state["media_run"]["runId"]
         current = media_status(await tools.get_media_run(run_id), run_id)
-        if (current.get("quoteId") != state["confirmed_quote"]["quoteId"]
-                or current.get("inputFingerprint") != state["quote"]["inputFingerprint"]):
+        if not matches_media_run(state, current):
             raise ContentBusinessError(409, "QUOTE_RECEIPT_UNVERIFIED")
         return {"media_status": current, "conclusion_dependencies": _dependencies(state, "media_status"),
                 **({"media_run": current} if not state["media_run"].get("status") else {})}

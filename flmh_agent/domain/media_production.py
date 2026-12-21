@@ -80,6 +80,39 @@ def media_status(result: Mapping[str, Any], run_id: str) -> dict[str, Any]:
     return dict(result)
 
 
+def matches_media_run(state: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
+    submitted = state.get("media_run") or {}
+    quote = state.get("quote") or {}
+    confirmed = state.get("confirmed_quote") or {}
+    if (not submitted.get("runId") or current.get("runId") != submitted["runId"]
+            or not quote.get("quoteId") or any(row.get("quoteId") != quote["quoteId"] for row in (submitted, current, confirmed))
+            or not quote.get("inputFingerprint") or current.get("inputFingerprint") != quote["inputFingerprint"]
+            or not quote.get("input") or current.get("input") != quote["input"]
+            or current.get("executionMode") != quote.get("executionMode")):
+        return False
+    previous = state.get("media_status") or submitted
+    if (previous.get("inputFingerprint") and previous["inputFingerprint"] != current["inputFingerprint"]
+            or previous.get("status") in MEDIA_TERMINAL_STATUSES and previous["status"] != current.get("status")):
+        return False
+    nodes = current.get("nodes")
+    if (not isinstance(nodes, list) or len(nodes) != 2 or not isinstance(previous.get("nodes", []), list)
+            or any(not isinstance(node, Mapping) or not node.get("inputFingerprint") or not node.get("requestId")
+                   or not isinstance(node.get("nodeKey"), str) for node in nodes)):
+        return False
+    by_key = {node.get("nodeKey"): node for node in nodes}
+    if set(by_key) != {"image", "video"} or any(type(node.get("attempt")) is not int or node["attempt"] < 0 for node in nodes):
+        return False
+    for prior in previous.get("nodes", []):
+        if not isinstance(prior, Mapping) or not isinstance(prior.get("nodeKey"), str):
+            return False
+        fresh = by_key.get(prior.get("nodeKey"))
+        if (not fresh or type(prior.get("attempt")) is not int or fresh["attempt"] < prior["attempt"]
+                or fresh.get("inputFingerprint") != prior.get("inputFingerprint")
+                or fresh["attempt"] == prior["attempt"] and prior.get("requestId") and fresh.get("requestId") != prior["requestId"]):
+            return False
+    return True
+
+
 def summarize_media(result: Mapping[str, Any]) -> str:
     status = result["status"]
     prefix = f"媒体任务 {result['runId']}；执行模式：{result.get('executionMode')}；状态：{status}。"
