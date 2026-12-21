@@ -81,17 +81,16 @@ def screen_candidate(candidate: Mapping[str, Any], query: Mapping[str, Any]) -> 
     keyword = query.get("keyword") or ""
     term = search_term(keyword)
     requested = _specifications(keyword)
-    reviewed = bool(identity.get("sourceRef") and identity.get("revision") and identity.get("modelKey")
-                    and identity.get("specification") and identity.get("category") == category)
+    reviewed = bool(identity.get("sourceRef") and identity.get("modelKey") and identity.get("specification")
+                    and identity.get("category") == category and type(identity.get("revision")) is int
+                    and identity["revision"] > 0 and type(identity.get("factVersion")) is int
+                    and type(product.get("factVersion")) is int and 0 < identity["factVersion"] <= product["factVersion"])
     alias = reviewed and term and term in identity.get("aliases", [])
     literal = bool(term and term in _normalized(title))
     observed = _specifications(title)
-    if reviewed:
-        reviewed_specs = _specifications(identity["specification"])
-        if any(unit in observed and values != observed[unit] for unit, values in reviewed_specs.items()):
-            reviewed = False
-            alias = False
-    if reviewed:
+    reviewed_specs = _specifications(identity["specification"]) if reviewed else {}
+    contradictory = any(unit in observed and values != observed[unit] for unit, values in reviewed_specs.items())
+    if not contradictory:
         for unit, values in reviewed_specs.items():
             observed.setdefault(unit, set()).update(values)
     checks: dict[str, str] = {}
@@ -123,8 +122,8 @@ def screen_candidate(candidate: Mapping[str, Any], query: Mapping[str, Any]) -> 
           "名称、别称与指定品类不足以确定可比关系", "product")
     conflict = any(unit in observed and not values.issubset(observed[unit]) for unit, values in requested.items())
     unproven = any(observed.get(unit) != values for unit, values in requested.items())
-    check("specification", False if conflict else None if unproven else True,
-          "关键规格冲突" if conflict else "关键规格缺失或包含多个版本", "specification")
+    check("specification", None if contradictory else False if conflict else None if unproven else True,
+          "标题与已核对规格矛盾" if contradictory else "关键规格冲突" if conflict else "关键规格缺失或包含多个版本", "specification")
     match = "COMPARABLE" if all(checks[name] == "PASS" for name in ("name", "category", "specification")) else "UNCERTAIN"
     if alias:
         reasons.append("已核对的别称与类目一致")
@@ -142,12 +141,12 @@ def identify_variants(screened: list[dict[str, Any]]) -> None:
     by_variant: dict[tuple[str, str, str], set[str]] = {}
     for item in screened:
         identity = item["identity"]
-        if identity and item["match"] == "COMPARABLE":
+        if item["eligible"] and identity and item["match"] == "COMPARABLE":
             key = (identity["category"], identity["modelKey"], _normalized(identity["specification"]))
             by_variant.setdefault(key, set()).add(item["productId"])
     for item in screened:
         identity = item["identity"]
-        if identity and item["match"] == "COMPARABLE":
+        if item["eligible"] and identity and item["match"] == "COMPARABLE":
             key = (identity["category"], identity["modelKey"], _normalized(identity["specification"]))
             if len(by_variant[key]) > 1:
                 item["match"] = "SAME_MODEL"
