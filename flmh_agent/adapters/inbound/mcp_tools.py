@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable
 from typing import Any
 from typing import Annotated
 
@@ -10,8 +11,16 @@ from flmh_agent.adapters.outbound.java_gateway import JavaGatewayClient
 from flmh_agent.config import Settings
 from flmh_agent.adapters.inbound.identity import IdentityMiddleware
 from flmh_agent.adapters.outbound.identity import JavaIdentityVerifier
+from flmh_agent.domain.content import ContentBusinessError
 from flmh_agent.domain.identity import AuthenticationError, bind_identity, current_identity
 from flmh_agent.ports.identity import IdentityVerifierPort
+
+
+async def _content_result(call: Awaitable[dict[str, Any]]) -> dict[str, Any]:
+    try:
+        return await call
+    except ContentBusinessError as exc:
+        return {"businessError": {"status": exc.status, "code": exc.code}}
 
 
 class AuthenticatedMcpServer(FastMCP):
@@ -95,6 +104,7 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         brief: str,
         budget_max: float | None = None,
         target_language: str | None = None,
+        budget_currency: Annotated[str | None, Field(pattern=r"^[A-Z]{3}$")] = None,
     ) -> dict[str, Any]:
         """Create a content quote. It does not submit a production task."""
         payload: dict[str, Any] = {
@@ -105,7 +115,9 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         }
         if target_language:
             payload["target_language"] = target_language
-        return await gateway.create_quote(payload)
+        if budget_currency:
+            payload["budget_currency"] = budget_currency
+        return await _content_result(gateway.create_quote(payload))
 
     @server.tool(name="product_history")
     async def product_history(
@@ -126,7 +138,7 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         """Record explicit confirmation for a quoted content task."""
         if confirmed is not True:
             raise ValueError("confirmed must be explicitly true")
-        return await gateway.confirm_quote(quote_id)
+        return await _content_result(gateway.confirm_quote(quote_id))
 
     @server.tool(name="product_daily_statistics")
     async def product_daily_statistics(
@@ -158,7 +170,7 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         }
         if target_language:
             payload["target_language"] = target_language
-        return await gateway.submit_task(payload, idempotency_key)
+        return await _content_result(gateway.submit_task(payload, idempotency_key))
 
     @server.tool(name="content_task_get")
     async def content_task_get(task_id: str) -> dict[str, Any]:
@@ -178,16 +190,18 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         aspect_ratio: Annotated[str, Field(pattern=r"^(1:1|3:4|4:3|9:16|16:9)$")],
         duration_seconds: Annotated[int, Field(strict=True, ge=2, le=15)],
         budget_max: Annotated[float, Field(ge=0, allow_inf_nan=False)],
+        budget_currency: Annotated[str | None, Field(pattern=r"^[A-Z]{3}$")] = None,
         origin_run_id: Annotated[str | None, Field(min_length=1, max_length=96)] = None,
         target_language: Annotated[str | None, Field(pattern=r"^[a-z]{2}(?:-[A-Z]{2})?$")] = None,
     ) -> dict[str, Any]:
         """Quote an image-to-video production; no provider call or paid submission occurs before confirmation."""
-        return await gateway.create_media_quote({
+        return await _content_result(gateway.create_media_quote({
             "product_id": product_id, "image_prompt": image_prompt, "video_prompt": video_prompt,
             "aspect_ratio": aspect_ratio, "duration_seconds": duration_seconds,
             "budget_max": budget_max, "origin_run_id": origin_run_id,
             **({"target_language": target_language} if target_language else {}),
-        })
+            **({"budget_currency": budget_currency} if budget_currency else {}),
+        }))
 
     @server.tool(name="media_production_submit")
     async def media_production_submit(
@@ -197,7 +211,7 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         """Create a media run from an already confirmed quote. The service enforces confirmation and idempotency."""
         if not quote_id.strip() or not idempotency_key.strip() or idempotency_key != idempotency_key.strip():
             raise ValueError("quote_id and idempotency_key must be non-blank; key cannot have surrounding whitespace")
-        return await gateway.submit_media_run(quote_id, idempotency_key)
+        return await _content_result(gateway.submit_media_run(quote_id, idempotency_key))
 
     @server.tool(name="media_production_get")
     async def media_production_get(run_id: Annotated[str, Field(min_length=1, max_length=96)]) -> dict[str, Any]:
@@ -213,7 +227,7 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         """Revise an explicitly failed media run using a new confirmed quote bound to origin_run_id; never retries unknown outcomes."""
         if not quote_id.strip() or not run_id.strip() or not idempotency_key.strip() or idempotency_key != idempotency_key.strip():
             raise ValueError("run, quote and idempotency key are required; key cannot have surrounding whitespace")
-        return await gateway.revise_media_run(run_id, quote_id, idempotency_key)
+        return await _content_result(gateway.revise_media_run(run_id, quote_id, idempotency_key))
 
     @server.tool(name="media_production_advance")
     async def media_production_advance(run_id: Annotated[str, Field(min_length=1, max_length=96)]) -> dict[str, Any]:

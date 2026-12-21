@@ -7,6 +7,7 @@ from urllib.parse import quote
 import httpx
 
 from flmh_agent.config import Settings
+from flmh_agent.domain.content import ContentBusinessError
 from flmh_agent.domain.models import ProductDailyQuery, ProductHistoryQuery, ProductLookupQuery
 from flmh_agent.domain.identity import current_identity
 
@@ -33,6 +34,8 @@ class JavaGatewayClient:
         }
         if request.get("target_language"):
             payload["targetLanguage"] = request["target_language"]
+        if request.get("budget_currency"):
+            payload["budgetCurrency"] = request["budget_currency"]
         return await self._request("POST", "/api/v1/content/quotes", json=payload)
 
     async def product_ranking(self, region: str, limit: int) -> dict[str, Any]:
@@ -117,6 +120,8 @@ class JavaGatewayClient:
                    "durationSeconds": request["duration_seconds"], "budgetMax": request["budget_max"]}
         if request.get("target_language"):
             payload["targetLanguage"] = request["target_language"]
+        if request.get("budget_currency"):
+            payload["budgetCurrency"] = request["budget_currency"]
         if request.get("origin_run_id"):
             payload["originRunId"] = request["origin_run_id"]
         return await self._request("POST", "/api/v1/content/media-productions/quotes", json=payload)
@@ -178,6 +183,11 @@ class JavaGatewayClient:
                 trust_env=False,
             ) as client:
                 response = await client.request(method, path, **kwargs)
+        if path.startswith("/api/v1/content/") and response.status_code in (409, 422) and "json" in response.headers.get("content-type", ""):
+            problem = response.json()
+            code = problem.get("code") if isinstance(problem, dict) else None
+            if isinstance(code, str) and code:
+                raise ContentBusinessError(response.status_code, code)
         response.raise_for_status()
         value = response.json()
         if not isinstance(value, dict):

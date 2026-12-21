@@ -6,6 +6,13 @@ from typing import Any
 from flmh_agent.domain.models import ContentBrief
 
 
+class ContentBusinessError(RuntimeError):
+    def __init__(self, status: int, code: str):
+        self.status = status
+        self.code = code
+        super().__init__(f"content service returned {status} ({code})")
+
+
 def build_content_request(
     product: Mapping[str, Any],
     user_request: str,

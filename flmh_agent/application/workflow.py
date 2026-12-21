@@ -13,7 +13,7 @@ from langgraph.types import interrupt
 from pydantic import ValidationError
 
 from flmh_agent.config import Settings
-from flmh_agent.domain.content import build_content_request
+from flmh_agent.domain.content import ContentBusinessError, build_content_request
 from flmh_agent.domain.media_production import MediaOptions, MediaProductionRequest, media_status, summarize_media
 from flmh_agent.domain.models import AgentPlan, AgentState, ContentBrief, ProductQuery
 from flmh_agent.domain.planning import CREATOR_COUNT_TERMS, find_product_currency, request_amounts
@@ -323,8 +323,20 @@ def build_workflow(
                 "conclusion_dependencies": _dependencies(state, "content_brief")}
 
     async def create_quote(state: AgentState) -> dict[str, Any]:
+        try:
+            return await request_quote(state)
+        except ContentBusinessError as exc:
+            if exc.status == 422 and exc.code == "BUDGET_EXCEEDED":
+                return {"required_slots": ["budget_max"], "error": "创作费超过预算上限，请调整生产预算。", "budget_ok": False}
+            if exc.status == 422 and exc.code == "BUDGET_CURRENCY_MISMATCH":
+                return {"required_slots": ["budget_currency"], "error": "预算与创作费币种不一致，请修订预算币种。", "budget_ok": False}
+            raise
+
+    async def request_quote(state: AgentState) -> dict[str, Any]:
         product = state["selected_product"]
         media_request = {}
+        budget_currency = state["plan"].get("budget_currency")
+        currency_input = {"budget_currency": budget_currency} if budget_currency else {}
         if state["plan"]["content_type"] == "product_media":
             specification = _media_specification(state)
             if any(len(specification[name]) > 2000 for name in ("image_prompt", "video_prompt")):
@@ -335,7 +347,7 @@ def build_workflow(
             origin = state.get("media_origin_run")
             if origin:
                 media_request["origin_run_id"] = origin["runId"]
-            quote = await tools.create_media_quote(media_request)
+            quote = await tools.create_media_quote({**media_request, **currency_input})
             if origin:
                 _validate_media_revision_quote(quote, origin, media_request)
         else:
@@ -347,18 +359,15 @@ def build_workflow(
             }
             if state["content_brief"].get("target_language"):
                 quote_req["target_language"] = state["content_brief"]["target_language"]
-            quote = await tools.create_quote(quote_req)
+            quote = await tools.create_quote({**quote_req, **currency_input})
         amount = _quote_amount(quote)
         quote_id = _required_identifier(quote, "quoteId", "id", "quote_id")
         budget = state["plan"]["budget_max"]
-        budget_currency = state["plan"].get("budget_currency")
         dependencies = _dependencies(state, "quote")
         if media_request:
             dependencies["media_request"] = dict(dependencies["quote"])
         if budget_currency and quote.get("currency") != budget_currency:
-            return {"quote": dict(quote), "media_request": media_request, "budget_ok": False,
-                    "conclusion_dependencies": dependencies,
-                    "error": f"请求明确使用 {budget_currency} 预算，但报价使用 {quote.get('currency')}；未换汇、未确认或创建任务，请修订预算币种。"}
+            raise ContentBusinessError(422, "BUDGET_CURRENCY_MISMATCH")
         within_budget = budget is None or amount <= Decimal(str(budget))
         prompt = {
             "kind": "budget_confirmation",

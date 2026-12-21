@@ -9,6 +9,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
 from flmh_agent.config import Settings
+from flmh_agent.domain.content import ContentBusinessError
 from flmh_agent.domain.models import ProductQuery
 from flmh_agent.domain.identity import UserIdentity, current_identity
 
@@ -148,12 +149,14 @@ class McpProductContentAdapter:
         if result.isError:
             raise RuntimeError(_read_text(result.content) or f"MCP tool failed: {name}")
         structured = getattr(result, "structuredContent", None)
-        if isinstance(structured, dict):
-            return structured
-        content = _read_text(result.content)
-        value = json.loads(content)
+        value = structured if isinstance(structured, dict) else json.loads(_read_text(result.content))
         if not isinstance(value, dict):
             raise TypeError(f"MCP tool {name} returned a non-object response")
+        if "businessError" in value:
+            error = value["businessError"]
+            if not isinstance(error, dict) or error.get("status") not in (409, 422) or not isinstance(error.get("code"), str):
+                raise RuntimeError("invalid content business error")
+            raise ContentBusinessError(error["status"], error["code"])
         return value
 
 
