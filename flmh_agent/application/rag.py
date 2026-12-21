@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import re
@@ -164,11 +165,15 @@ class LocalCorpusFallbackKnowledgeService:
         self._idf: dict[str, float] = {}
         self._avg_dl: float = 1.0
         self._loaded = False
+        self._corpus_version = ""
 
     @property
     def corpus_version(self) -> str:
         self._ensure_loaded()
-        return self._children[0].version if self._children else ""
+        return self._corpus_version
+
+    async def active_corpus_version(self) -> str:
+        return self.corpus_version
 
     def _resolve_corpus_path(self) -> Path | None:
         if self._corpus_path is not None:
@@ -182,10 +187,10 @@ class LocalCorpusFallbackKnowledgeService:
     def _ensure_loaded(self) -> None:
         if self._loaded:
             return
-        self._loaded = True
         path = self._resolve_corpus_path()
         if path is None:
             return
+        digest = hashlib.sha256()
         parents: dict[str, Chunk] = {}
         children: list[Chunk] = []
         with path.open("r", encoding="utf-8") as handle:
@@ -193,7 +198,10 @@ class LocalCorpusFallbackKnowledgeService:
                 raw = line.strip()
                 if not raw:
                     continue
+                digest.update((raw + "\n").encode("utf-8"))
                 item = json.loads(raw)
+                if not isinstance(item, dict):
+                    raise ValueError("invalid local corpus row")
                 chunk = Chunk(
                     chunk_id=str(item["id"]),
                     parent_id=str(item.get("parent_id", "")),
@@ -223,6 +231,8 @@ class LocalCorpusFallbackKnowledgeService:
         self._child_tfs = tfs
         self._avg_dl = total_len / n_docs if total_len else 1.0
         self._idf = {term: math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5)) for term, df in doc_freq.items()}
+        self._corpus_version = digest.hexdigest() if self._children else ""
+        self._loaded = True
 
     def search_chunks(self, question: str, *, limit: int | None = None) -> list[Chunk]:
         if not question.strip():

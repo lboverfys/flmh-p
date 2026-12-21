@@ -40,7 +40,7 @@ class ReadBudget:
 
     async def run(self, operation: Callable[[], Awaitable[T]], *, kind: str = "read") -> T:
         self.check()
-        if kind == "read":
+        if kind in {"read", "bi"}:
             if self.reads >= self.limit:
                 raise ReadFailure("READ_CALLS_EXHAUSTED")
             self.reads += 1
@@ -51,7 +51,14 @@ class ReadBudget:
         self.calls += 1
         try:
             async with asyncio.timeout_at(self.deadline):
-                return await operation()
+                value = await operation()
+            if asyncio.get_running_loop().time() >= self.deadline:
+                raise ReadFailure("READ_TIME_EXHAUSTED")
+            if kind == "corpus" and not isinstance(value, str):
+                raise ReadFailure("TOOL_RESPONSE_INVALID:corpus")
+            if kind in {"read", "bi", "metadata", "evidence"} and not isinstance(value, Mapping):
+                raise ReadFailure("TOOL_RESPONSE_INVALID:" + kind)
+            return value
         except (PermissionError, ReadFailure):
             raise
         except httpx.HTTPStatusError as failure:
@@ -63,9 +70,16 @@ class ReadBudget:
             expired = asyncio.get_running_loop().time() >= self.deadline
             raise ReadFailure("READ_TIME_EXHAUSTED" if expired else "TOOL_TIMEOUT") from failure
         except ExceptionGroup as failure:
-            if failure.subgroup(PermissionError):
+            if failure.subgroup(lambda exc: isinstance(exc, PermissionError) or
+                                isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403)):
                 raise
             raise ReadFailure("TOOL_FAILED:" + type(failure).__name__) from failure
+        except (KeyError, ValueError, TypeError, IndexError) as failure:
+            if kind == "bi":
+                raise
+            if kind == "decision":
+                raise ReadFailure("READ_ACTION_NOT_ALLOWED") from failure
+            raise ReadFailure("TOOL_RESPONSE_INVALID:" + type(failure).__name__) from failure
         except (httpx.RequestError, OSError, RuntimeError) as failure:
             raise ReadFailure("TOOL_FAILED:" + type(failure).__name__) from failure
 

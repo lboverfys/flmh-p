@@ -228,6 +228,8 @@ def build_workflow(
             result["market_decision"] = {}
             result["decision_facts"] = {}
             result["content_brief"] = {}
+            if "knowledge" in failures or "content_rules" in failures:
+                result.update(knowledge_result={}, knowledge_cache_key="", rule_cache={})
         return {**result, "read_budget": spent}
 
     async def guarded(name: str, operation: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
@@ -246,7 +248,7 @@ def build_workflow(
     async def run_bi_query(state: AgentState, budget: ReadBudget) -> dict[str, Any]:
         if bi_query is None or not bi_principal:
             return {"configuration_todos": ["BI_DATABASE_URI", "SQL_PERMISSIONS"], "error": "缺少授权的只读分析配置。"}
-        result = await budget.run(lambda: bi_query.query(state["plan"]["analysis_question"], bi_principal))
+        result = await budget.run(lambda: bi_query.query(state["plan"]["analysis_question"], bi_principal), kind="bi")
         return {"bi_result": dict(result), "query_outcomes": {"bi": "SUCCEEDED" if result.get("rows") else "EMPTY"}}
 
     def missing_product(name: str) -> dict[str, Any]:
@@ -270,11 +272,11 @@ def build_workflow(
         product = state["plan"]["product_history_id"]
         fetch = tools.get_creator_observations if _creator_count_request(state["user_request"]) else tools.get_product_history
         history = dict(await budget.run(lambda: fetch(product)))
-        if (history.get("product") or {}).get("id") != product:
+        if not isinstance(history.get("product"), Mapping) or history["product"].get("id") != product:
             return missing_product("product_history")
         if problem := direct_qualification(state, history["product"], "product_history"):
             return problem
-        if not isinstance(history.get("metrics"), list):
+        if not isinstance(history.get("metrics"), list) or any(not isinstance(row, Mapping) for row in history["metrics"]):
             raise ReadFailure("TOOL_RESPONSE_INVALID:history")
         return {"product_history": history, "query_outcomes": {"product_history": "SUCCEEDED" if history["metrics"] else "EMPTY"},
                 "conclusion_dependencies": _dependencies(state, "product_history")}
@@ -282,7 +284,7 @@ def build_workflow(
     async def read_product_detail(state: AgentState, budget: ReadBudget) -> dict[str, Any]:
         product_id = state["plan"]["product_detail_id"]
         detail = dict(await budget.run(lambda: tools.get_product_detail(product_id)))
-        if (detail.get("product") or {}).get("id") != product_id:
+        if not isinstance(detail.get("product"), Mapping) or detail["product"].get("id") != product_id:
             return missing_product("product_detail")
         if problem := direct_qualification(state, detail["product"], "product_detail"):
             return problem
@@ -301,7 +303,9 @@ def build_workflow(
             product = saved["product"]
         else:
             detail = await budget.run(lambda: tools.get_product_detail(product_id), kind="metadata")
-            product = detail.get("product") or {}
+            product = detail.get("product")
+        if not isinstance(product, Mapping):
+            return missing_product("product_daily")
         source = product.get("source")
         if product.get("id") != product_id or not isinstance(source, str) or not source.strip():
             return missing_product("product_daily")
@@ -340,14 +344,14 @@ def build_workflow(
                             previous: Mapping[str, Any] | None, budget: ReadBudget) -> dict[str, Any]:
         slots = state["slot_values"]
         read_version = getattr(knowledge_query, "active_corpus_version", None)
-        version = (await budget.run(read_version, kind="metadata") if read_version
+        version = (await budget.run(read_version, kind="corpus") if read_version
                    else getattr(knowledge_query, "corpus_version", "") or (settings.rag_corpus_version if settings else ""))
         key = _fingerprint({"query": query, "corpus_version": version, "rule": RULE_VERSION,
                             "deps": {k: slots.get(k) for k in ("product_id", "product", "region", "target_language")}})
         if version and key == previous_key and previous:
             return {"key": key, "result": dict(previous)}
         result = dict(await budget.run(lambda: knowledge_query.retrieve(query), kind="evidence"))
-        if read_version and await budget.run(read_version, kind="metadata") != version:
+        if read_version and await budget.run(read_version, kind="corpus") != version:
             raise ReadFailure("CORPUS_VERSION_CHANGED")
         if not isinstance(result.get("chunks"), list):
             raise ReadFailure("TOOL_RESPONSE_INVALID:knowledge")
@@ -384,6 +388,7 @@ def build_workflow(
         if adaptive and len(queries) < 2:
             return {"required_slots": ["user_request"], "error": "请明确条件所需的只读查询和命中后的动作。"}
         single_read = (len(queries) == 1 and not product_id and not state["plan"]["create_content"]
+                       and not state["plan"].get("knowledge_query")
                        and (queries[0].get("tool_kind") == "product_ranking" or queries[0].get("product_id")))
         versions = {} if single_read else dict(await budget.run(tools.product_versions, kind="metadata"))
         if not single_read and any(type(versions.get(key)) is not int or versions[key] < 0 for key in ("catalog", "ranking")):
@@ -444,8 +449,8 @@ def build_workflow(
                     try:
                         refreshed = await budget.run(lambda: _candidate_batch(
                             tools, [query], {"versions": versions, "days": days}))
-                        latest = market_decision(list(refreshed.values()), state["user_request"])
-                    except (ValueError, KeyError, TypeError) as exc:
+                        latest = market_decision([candidate_group(query, refreshed, 0, days)], state["user_request"])
+                    except (ValueError, KeyError, TypeError, IndexError, ArithmeticError) as exc:
                         raise ReadFailure("CANDIDATE_SNAPSHOT_CHANGED") from exc
                     eligible = next((row for row in latest["candidates"] if row["productId"] == product_id
                                      and row["region"] == slots["region"] and row["eligible"]), None)
@@ -1140,15 +1145,17 @@ def _catalog_arguments(query: dict[str, Any], completed: Mapping[str, dict[str, 
 
 
 async def _candidate_batch(tools: ProductContentPort, queries: list[dict[str, Any]],
-                           selection: Mapping[str, Any]) -> dict[str, Any]:
+                           selection: Mapping[str, Any]) -> Mapping[str, Any]:
     filters = [{"region": query["region"], "term": search_term(query.get("keyword")),
                 "category": query.get("category"), "max_price": query.get("max_price"),
                 "currency": query["currency"]} for query in queries]
     batch = await tools.product_candidates(filters, selection["days"])
-    if (len(batch["groups"]) != len(queries)
-            or any(batch["versions"][key] != selection["versions"][key] for key in ("catalog", "ranking"))):
-        raise ValueError("CANDIDATE_SNAPSHOT_CHANGED")
-    return {q["query_id"]: candidate_group(q, batch, index, selection["days"]) for index, q in enumerate(queries)}
+    if (not isinstance(batch, Mapping) or not isinstance(batch.get("groups"), list)
+            or len(batch["groups"]) != len(queries) or not isinstance(batch.get("asOf"), str)):
+        raise ReadFailure("TOOL_RESPONSE_INVALID:candidates")
+    if any(batch["versions"][key] != selection["versions"][key] for key in ("catalog", "ranking")):
+        raise ReadFailure("CANDIDATE_SNAPSHOT_CHANGED")
+    return batch
 
 
 async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPort,
@@ -1208,6 +1215,7 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
         catalog: dict[str, tuple[dict[str, Any], str]] = {}
         invalid: dict[str, ValueError] = {}
         requests = []
+        positions = {}
         for name in ready:
             query = pending[name]
             if query.get("tool_kind") in {"product_trend", "product_creators"} or bound and bound["region"] == query.get("region"):
@@ -1226,6 +1234,7 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
             key = cache_key(query, arguments=arguments, days=selection["days"] if market else None)
             catalog[name] = arguments, key
             if market and key not in previous:
+                positions[name] = len(requests)
                 requests.append(arguments)
         batch = (asyncio.create_task(budget.run(lambda: _candidate_batch(tools, requests, selection)))
                  if requests and selection else None)
@@ -1297,8 +1306,10 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
             arguments, key = catalog[name]
             if key in previous:
                 return name, dict(previous[key]), key, True
-            if batch is not None and "query_id" in arguments:
-                return name, (await batch)[name], key, False
+            if batch is not None and name in positions:
+                # A malformed market group does not invalidate other groups from the same verified batch.
+                group = candidate_group(arguments, await batch, positions[name], selection["days"])
+                return name, group, key, False
             result = dict(await budget.run(lambda: tools.search_products(arguments)))
             entries = result.get("products", result.get("data"))
             if isinstance(entries, Mapping):
@@ -1317,7 +1328,7 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
                     failures[name] = str(outcome)
                     del pending[name]
                     continue
-                if not isinstance(outcome, (ValueError, KeyError, TypeError)):
+                if not isinstance(outcome, (ValueError, KeyError, TypeError, IndexError, ArithmeticError)):
                     raise outcome
                 if str(outcome) == "PRODUCT_BINDING_ID_MISSING" and not bound:
                     try:

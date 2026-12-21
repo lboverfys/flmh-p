@@ -18,6 +18,8 @@ def _check_window(metrics: Mapping[str, Any], cutoff: datetime, days: int) -> No
     if metrics["startDate"] != start.isoformat() or metrics["endExclusive"] != end.isoformat():
         raise ValueError("candidate metrics use a different observation window")
     sales, coverage = metrics["sales"], metrics["coverage"]
+    if not isinstance(sales, Mapping) or not isinstance(coverage, Mapping):
+        raise ValueError("candidate indicators must include their observation metadata")
     window = sales["window"]
     count = window["validPoints"]
     if type(count) is not int or not 0 <= count <= days:
@@ -49,13 +51,19 @@ def candidate_group(query: dict[str, Any], batch: Mapping[str, Any], index: int,
     as_of = batch["asOf"]
     cutoff = datetime.fromisoformat(as_of.replace("Z", "+00:00"))
     group = batch["groups"][index]
-    if cutoff.tzinfo is None or group["filterIndex"] != index or len(group["candidates"]) > 50:
+    if (cutoff.tzinfo is None or not isinstance(group, Mapping) or type(group.get("filterIndex")) is not int
+            or group["filterIndex"] != index or type(group.get("truncated")) is not bool
+            or not isinstance(group.get("candidates"), list) or len(group["candidates"]) > 50):
         raise ValueError("candidate response does not match requested snapshot")
     screened = []
     seen = set()
     for entry in group["candidates"]:
+        if (not isinstance(entry, Mapping) or not isinstance(entry.get("product"), Mapping)
+                or not isinstance(entry.get("metrics"), Mapping)
+                or entry.get("identity") is not None and not isinstance(entry["identity"], Mapping)):
+            raise ValueError("incomplete candidate entry")
         product = entry["product"]
-        if not product.get("id") or product["id"] in seen:
+        if not isinstance(product.get("id"), str) or not product["id"] or product["id"] in seen:
             raise ValueError("missing or duplicate candidate ID")
         seen.add(product["id"])
         _check_window(entry["metrics"], cutoff, days)
