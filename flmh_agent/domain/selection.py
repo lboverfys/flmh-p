@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 import re
@@ -152,3 +153,48 @@ def identify_variants(screened: list[dict[str, Any]]) -> None:
                 item["match"] = "SAME_MODEL"
                 item["sameModelCount"] = len(by_variant[key])
                 item["reasons"].append("有来源的型号、类目和关键规格一致")
+
+
+def compare_candidates(items: list[dict[str, Any]]) -> None:
+    """Midrank among eligible candidates only. Never pool raw money, link counts or different observed spans."""
+    groups: dict[tuple[Any, ...], dict[str, tuple[Decimal, list[dict[str, Any]]]]] = defaultdict(dict)
+    for item in items:
+        item["percentiles"] = {}
+        if not item["eligible"]:
+            continue
+        facts, metrics = item["facts"], item["metrics"]
+        sales, coverage = metrics["sales"], metrics["coverage"]
+        window = sales["window"]
+        scope = (facts["source"], facts["region"], facts["category"], facts["currency"],
+                 metrics["startDate"], metrics["endExclusive"])
+        measures = {
+            "sales7d": ((sales.get("latest") or {}).get("sales7d"), (window.get("lastDate"),)),
+            "growth": (sales.get("growthRate"), (window.get("firstDate"), window.get("lastDate"))),
+            "coverage": (coverage.get("rate"), (coverage.get("snapshotId"),)),
+        }
+        for name, (value, period) in measures.items():
+            if value is None or not all(period):
+                continue
+            amount = Decimal(str(value))
+            if not amount.is_finite():
+                raise ValueError("non-finite comparison metric")
+            cohort = groups[(*scope, name, period)]
+            existing, targets = cohort.setdefault(item["productId"], (amount, []))
+            if existing != amount:
+                raise ValueError("inconsistent metric for the same product and observation period")
+            targets.append(item)
+
+    for key, group in groups.items():
+        ordered = sorted(group.values(), key=lambda pair: pair[0])
+        count = len(ordered)
+        start = 0
+        while start < count:
+            end = start + 1
+            while end < count and ordered[end][0] == ordered[start][0]:
+                end += 1
+            percentile = round((start + end - 1) / (2 * (count - 1)), 6) if count > 1 else None
+            for _, targets in ordered[start:end]:
+                for target in targets:
+                    target["percentiles"][key[-2]] = {"value": percentile, "sampleSize": count,
+                                                       "scope": "ELIGIBLE_CANDIDATES"}
+            start = end
