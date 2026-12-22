@@ -83,8 +83,8 @@ def screen_candidate(candidate: Mapping[str, Any], query: Mapping[str, Any]) -> 
     requested = _specifications(keyword)
     reviewed = bool(identity.get("sourceRef") and identity.get("modelKey") and identity.get("specification")
                     and identity.get("category") == category and type(identity.get("revision")) is int
-                    and identity["revision"] > 0 and type(identity.get("factVersion")) is int
-                    and type(product.get("factVersion")) is int and 0 < identity["factVersion"] <= product["factVersion"])
+                    and identity["revision"] > 0 and type(identity.get("factVersion")) is int and identity["factVersion"] > 0
+                    and type(product.get("factVersion")) is int and product["factVersion"] > 0)
     alias = reviewed and term and term in identity.get("aliases", [])
     literal = bool(term and term in _normalized(title))
     observed = _specifications(title)

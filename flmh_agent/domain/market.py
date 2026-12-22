@@ -13,6 +13,15 @@ from .selection import compare_candidates, identify_variants, screen_candidate
 RULE_VERSION = "market-selection-v3"
 
 
+def _evidence_time(value: Any, cutoff: datetime) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("candidate evidence lacks its observation time")
+    observed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if observed.tzinfo is None or observed > cutoff:
+        raise ValueError("candidate evidence is outside the snapshot")
+    return observed
+
+
 def _check_window(metrics: Mapping[str, Any], cutoff: datetime, days: int) -> None:
     end = cutoff.astimezone(timezone.utc).date()
     start = end - timedelta(days=days)
@@ -43,6 +52,7 @@ def _check_window(metrics: Mapping[str, Any], cutoff: datetime, days: int) -> No
                 or type(denominator) is not int or denominator <= 0
                 or not 0 <= numerator <= denominator or coverage.get("unavailableReason")
                 or not coverage.get("sourceRef") or not coverage.get("snapshotId")
+                or _evidence_time(coverage.get("observedAt"), cutoff).astimezone(timezone.utc).date() < end
                 or Decimal(str(coverage["rate"])) != (Decimal(numerator) / denominator).quantize(
                     Decimal("0.000001"), rounding=ROUND_HALF_UP)):
             raise ValueError("creator coverage lacks a consistent active population")
@@ -74,6 +84,9 @@ def candidate_group(query: dict[str, Any], batch: Mapping[str, Any], index: int,
         if not isinstance(product.get("id"), str) or not product["id"] or product["id"] in seen:
             raise ValueError("missing or duplicate candidate ID")
         seen.add(product["id"])
+        if entry.get("identity") is not None:
+            # The catalogue verifies the reviewed snapshot by ID. Local record numbers do not order observations.
+            _evidence_time(entry["identity"].get("reviewedAt"), cutoff)
         _check_window(entry["metrics"], cutoff, days)
         item = screen_candidate(entry, query)
         for name, observed, reason in (
@@ -85,9 +98,8 @@ def candidate_group(query: dict[str, Any], batch: Mapping[str, Any], index: int,
                 item["checks"][name] = "UNKNOWN"
                 item["missing"].append(name)
                 item["reasons"].append(reason)
-        if item["checks"]["provenance"] == "PASS" and datetime.fromisoformat(
-                product["observedAt"].replace("Z", "+00:00")) > cutoff:
-            raise ValueError("candidate observation exceeds as_of")
+        if item["checks"]["provenance"] == "PASS":
+            _evidence_time(product["observedAt"], cutoff)
         screened.append({**item, "facts": fact_reference(product), "metrics": entry["metrics"],
                          "as_of": as_of, "query": query, "windowDays": days, "requiredMetrics": required})
     return {"products": [entry["product"] for entry, item in zip(group["candidates"], screened) if item["eligible"]],
