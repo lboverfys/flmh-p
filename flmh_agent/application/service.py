@@ -381,12 +381,13 @@ class AgentApplication:
                         inherited.pop(unit, None)
             else:
                 conflicts.update(set(values.get("input_conflicts", [])) - supplied.keys())
+            patch = normalize_slots(supplied)
             updates = slot_patch(current_slots, supplied)
             if "input_conflicts" not in values:
                 # Older selections filled this slot from the product price without a user-specified cap unit.
                 inherited.pop("product_currency", None)
                 if "product_currency" in supplied:
-                    updates["product_currency"] = normalize_slots(supplied)["product_currency"]
+                    updates["product_currency"] = patch["product_currency"]
                 elif (supplied.get("product_max_price", current_slots.get("product_max_price")) is not None
                       or "product_max_price" not in supplied and any(q.get("max_price") is not None for q in plan.get("queries", []))):
                     conflicts.add("product_currency")
@@ -394,20 +395,41 @@ class AgentApplication:
                 if field in values.get("input_conflicts", []) or field in conflicts or (
                     user_request != values["user_request"] and field not in inherited
                 ):
-                    updates[field] = normalize_slots(supplied)[field]
+                    updates[field] = patch[field]
+            searches = [q for q in plan.get("queries", []) if q.get("tool_kind") == "product_search"]
+            requested_region = patch["region"] if supplied.get("region") else None
+            clear_all = all(k in supplied and supplied[k] is None for k in ("product_max_price", "product_currency"))
+            prior_query = (values.get("market_choice") or {}).get("query", {}).get("query_id")
+            if requested_region and len(searches) > 1 and user_request == values["user_request"]:
+                targets = [q for q in searches if q.get("region") == requested_region]
+                if len(targets) == 1 and not conflicts and not values.get("input_conflicts"):
+                    for field, key in (("product_max_price", "max_price"), ("product_currency", "currency")):
+                        if field in supplied and not clear_all:
+                            value = patch[field]
+                            if value == targets[0].get(key):
+                                updates.pop(field, None)
+                            else:
+                                updates[field] = value
+                if targets and requested_region != current_slots.get("region"):
+                    for field in ("product", "product_max_price", "product_currency"):
+                        inherited.pop(field, None)
+                if {"product", "product_max_price", "product_currency"}.intersection(updates):
+                    updates["region"] = requested_region
             if supplied.get("region") and not values.get("slot_overrides", {}).get("region") and (
                 updates.get("product_id") or current_slots.get("product_id") or "region" in values.get("required_slots", [])
             ):
                 # An inferred default does not qualify as a confirmed market for an explicit ID.
-                updates["region"] = normalize_slots(supplied)["region"]
+                updates["region"] = requested_region
             if "product_max_price" in supplied:
-                capped = [q for q in plan.get("queries", []) if q.get("max_price") is not None]
-                if supplied["product_max_price"] is None and (capped or current_slots.get("product_max_price") is not None):
+                capped = [q for q in searches if q.get("max_price") is not None]
+                scope = updates.get("region", inherited.get("region"))
+                scoped_caps = [q for q in capped if clear_all or not scope or q.get("region") == scope]
+                if not clear_all and prior_query and any(q.get("query_id") == prior_query for q in searches):
+                    scoped_caps = [q for q in scoped_caps if q.get("query_id") == prior_query]
+                if supplied["product_max_price"] is None and (scoped_caps or not searches and current_slots.get("product_max_price") is not None):
                     # A null amount paired with a null unit clears all market caps, even on a selected branch.
                     updates["product_max_price"] = None
-                    if supplied.get("product_currency") is None and (
-                        "product_currency" in supplied or not inherited.get("region")
-                    ):
+                    if clear_all or not scope and "product_currency" not in supplied:
                         updates["product_currency"] = None
                     elif "product_currency" not in supplied:
                         inherited.pop("product_currency", None)
@@ -439,11 +461,11 @@ class AgentApplication:
                     raise ValueError("选定商品时请同时提供市场")
                 updates["product_id"] = supplied["product_id"]
                 choice = choose_market_product(decision, updates["product_id"],
-                                               normalize_slots(supplied)["region"] if supplied.get("region") else None,
+                                               requested_region,
                                                revision.candidate_query_id)
                 choices[choice["query"]["query_id"]] = choice
                 updates["region"] = choice["region"]
-                if choice["region"] != current_slots.get("region"):
+                if choice["region"] != current_slots.get("region") or prior_query != choice["query"]["query_id"]:
                     for field in ("product", "product_max_price", "product_currency"):
                         inherited.pop(field, None)
             elif binding_changed:

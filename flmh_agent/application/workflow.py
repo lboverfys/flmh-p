@@ -105,7 +105,9 @@ def build_workflow(
             normalized = normalize_slots(overrides)
         explicit = {key: normalized[key] for key in overrides}
         clear_caps = all(key in updates and updates[key] is None for key in ("product_max_price", "product_currency"))
+        choice = state.get("market_choice") or {}
         plan = _bind_plan_slots(plan, explicit, currency=state.get("budget_currency_override"), clear_caps=clear_caps,
+                                selected_query=choice.get("query", {}).get("query_id"),
                                 previous_region=state.get("slot_values", {}).get("region"))
         _validate_plan_content(plan)
         if plan.queries:
@@ -113,7 +115,6 @@ def build_workflow(
         route = execution_route(plan, state["user_request"])
         effective = dict(overrides)
         # Candidate defaults are scoped to this selection and must not become permanent overrides.
-        choice = state.get("market_choice") or {}
         if (complete_choice(choice) and choice.get("productId") == effective.get("product_id")
                 and choice.get("region") == effective.get("region")):
             effective.setdefault("product", choice["query"].get("keyword"))
@@ -510,7 +511,9 @@ def build_workflow(
             }
         bound = None
         binding_cache = {}
-        if product_id and not (adaptive and active):
+
+        async def verify_binding() -> dict[str, Any] | None:
+            nonlocal bound, binding_cache
             if not state.get("slot_overrides", {}).get("region"):
                 return {"required_slots": ["region"], "error": "请补充点选商品的目标市场后再查询。"}
             key = _fingerprint({"product": product_id, "region": slots["region"], "catalog": versions["catalog"],
@@ -546,6 +549,11 @@ def build_workflow(
                         "query_outcomes": {"product_detail": "MISSING_BINDING"}, "required_slots": issue[1],
                         "error": f"{issue[0]}，请核对条件或重新选择商品。尚未报价。"}
             binding_cache = {"key": key, "product": bound}
+            return None
+
+        if product_id and not (adaptive and active):
+            if issue := await verify_binding():
+                return issue
         catalog_ids = {q.get("query_id") or f"query-{i}" for i, q in enumerate(queries, 1)
                        if q["tool_kind"] == "product_search"}
         reuse_origin = bool(state.get("candidate_source") or active and active["query"]["query_id"] not in catalog_ids)
@@ -559,8 +567,10 @@ def build_workflow(
         decision_cache = {}
         statuses: dict[str, str] = {}
         repairs = dict(state.get("query_repairs", {}))
+        binding_failure = None
 
         async def decide(available: Mapping[str, Any], completed: Mapping[str, Any]) -> ReadDecision:
+            nonlocal binding_failure
             key = _fingerprint({"request": state["user_request"], "available": available,
                                 "completed": completed, "versions": versions})
             cached = state.get("decision_cache", {}).get(key)
@@ -569,6 +579,11 @@ def build_workflow(
             else:
                 choice = await budget.run(lambda: next_read(
                     planner, state["user_request"], state["plan"]["source"], available, completed), kind="decision")
+            # A saved alternative is still conditional. Check the selected ID only on entering its branch.
+            if choice.action == "read" and active and choices.get(choice.query_id) == active:
+                binding_failure = await verify_binding()
+                if binding_failure:
+                    return ReadDecision(action="clarify", reason=binding_failure["error"])
             decision_cache[key] = choice.model_dump(exclude_none=True)
             decisions.append(choice.model_dump(exclude_none=True))
             return choice
@@ -578,6 +593,8 @@ def build_workflow(
             batches_out=batches, bound=bound if not active else None, decide=decide if adaptive else None, selection={
                 "versions": versions, "binding": binding_cache.get("key"), "compare": compare,
                 "choices": choices, "required": required, "days": days})
+        if binding_failure:
+            return binding_failure
         catalog_results: list[dict[str, Any]] = []
         trends: dict[str, Any] = {}
         creators: dict[str, Any] = {}
@@ -1529,11 +1546,15 @@ def _creator_count_request(text: str) -> bool:
 
 
 def _bind_plan_slots(plan: AgentPlan, explicit: dict[str, Any], *, currency: str | None,
-                     previous_region: str | None = None, clear_caps: bool = False) -> AgentPlan:
+                     previous_region: str | None = None, selected_query: str | None = None,
+                     clear_caps: bool = False) -> AgentPlan:
     markets = list(dict.fromkeys(q.region for q in plan.queries if q.region))
     market = explicit.get("region")
-    if not market and any(q.query_id == "alternative" and q.depends_on == ["primary"] for q in plan.queries):
-        market = plan.queries[0].region
+    conditional = any(q.query_id == "alternative" and q.depends_on == ["primary"] for q in plan.queries)
+    if conditional:
+        market = market or plan.queries[0].region
+        if not selected_query:
+            selected_query = "alternative" if market in markets and market != plan.queries[0].region else "primary"
     # A selection targets its own branch. Moving that branch keeps other markets and their local caps intact.
     moved = previous_region if previous_region in markets else next(iter(markets), None)
     fields = {field: explicit[slot] for slot, field in (
@@ -1541,13 +1562,13 @@ def _bind_plan_slots(plan: AgentPlan, explicit: dict[str, Any], *, currency: str
     queries = []
     for query in plan.queries:
         region = query.region
-        if market and (len(markets) <= 1 or market not in markets and region == moved):
+        if market and (not conditional or query.query_id == selected_query) and (
+            len(markets) <= 1 or market not in markets and region == moved
+        ):
             region = market
         overrides = {"region": region}
         if query.tool_kind == "product_search":
-            if (not market or market == region) and not (
-                query.query_id == "alternative" and query.depends_on == ["primary"] and market == plan.queries[0].region
-            ):
+            if (not market or market == region) and (not conditional or query.query_id == selected_query):
                 overrides.update(fields)
                 if not market and len(markets) > 1 and previous_region and region != previous_region:
                     overrides.pop("keyword", None)

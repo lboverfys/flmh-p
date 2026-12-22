@@ -10,7 +10,7 @@ from .planning import (
     CONTENT_TERMS, CREATOR_COUNT_TERMS, CREATOR_QUERY_TERMS, DAILY_TERMS, HISTORY_TERMS,
     RAG_INTENT_TERMS, Planner, PlanningClarification, RuleBasedPlanner, explicit_product_id, requested_window, wants_trend,
 )
-from .regions import request_regions, unquoted
+from .regions import canonical_region, request_regions, unquoted
 
 _CONDITIONAL = re.compile(r"如果|若(?:有|无|没|是|销量|价格|趋势|查询|上涨|下降)|否则|视结果|根据.{0,18}(?:结果|走势|情况).{0,8}(?:决定|选择|再查)|\b(?:if|otherwise)\b", re.I)
 _EMPTY_ALTERNATIVE = re.compile(
@@ -57,14 +57,21 @@ class AdaptivePlanner:
                 return AgentPlan(summary="按明确编号读取商品关联数据。", queries=reads,
                                  create_content=False, content_type="", source="RULES")
         branch = _EMPTY_ALTERNATIVE.search(instructions)
-        if branch and not content and not identifier:
+        if branch and not content:
+            if identifier:
+                raise PlanningClarification("请先按条件查询，再从实际执行的市场中选择商品。", "product_id")
             parts = [text[:branch.start()], text[branch.end():]]
             if len(parts) == 2 and all(parts):
-                first = await self.rules.plan(parts[0], slots)
+                primary_markets, fallback_markets = (request_regions(part) for part in parts)
+                region = canonical_region(slots["region"]) if slots.get("region") else None
+                if region and primary_markets and region not in primary_markets + fallback_markets:
+                    raise PlanningClarification("指定市场不在首选或备选条件中，请核对市场。", "region")
+                secondary = bool(region and region in fallback_markets and region not in primary_markets and primary_markets)
+                first = await self.rules.plan(parts[0], {} if secondary else slots)
                 if len(first.queries) == 1 and first.queries[0].tool_kind == "product_search":
                     primary = first.queries[0]
-                    other = {}
-                    if not request_regions(parts[1]):
+                    other = dict(slots) if secondary else {}
+                    if not fallback_markets:
                         other["region"] = primary.region
                     inherit = re.search(r"(?:沿用|保持|同样的?)(?:原)?(?:限价|单价上限)", unquoted(parts[1]))
                     unlimited = re.search(r"不限价|不设(?:单价)?上限", unquoted(parts[1]))
@@ -78,11 +85,16 @@ class AdaptivePlanner:
                             raise PlanningClarification("当前查询上限不足以执行两个条件分支，请缩小范围。")
                         if not primary.keyword:
                             raise PlanningClarification("请明确首选商品检索词。", "product")
+                        if ((unlimited and (inherit or fallback.max_price is not None))
+                                or inherit and (primary.max_price is None or fallback.region != primary.region
+                                                or fallback.max_price is not None and fallback.max_price != primary.max_price
+                                                or fallback.currency and fallback.currency != primary.currency)):
+                            raise PlanningClarification("备用分支的限价要求不一致，请明确金额和币种或注明不限价。")
                         if primary.max_price is not None and fallback.max_price is None and not unlimited:
-                            if not inherit or fallback.region != primary.region:
+                            if not inherit:
                                 raise PlanningClarification("请明确备用市场的限价和币种，或注明不限价。")
                             fallback = fallback.model_copy(update={"max_price": primary.max_price, "currency": primary.currency})
-                        if not fallback.keyword:
+                        if not fallback.keyword and not fallback.category:
                             fallback = fallback.model_copy(update={"keyword": primary.keyword})
                         return AgentPlan(summary="首个查询没有合格结果时再查询指定备选项。",
                                          queries=[primary.model_copy(update={"query_id": "primary"}),
