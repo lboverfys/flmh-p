@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from typing import Annotated, Any, Literal, TypedDict
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictBool, ValidationInfo, field_validator, with_config
@@ -193,6 +193,32 @@ class AgentPlan(PlanResponse):
                 del remaining[identifier]
 
 
+class RankingSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True, allow_inf_nan=False)
+
+    productId: str = Field(min_length=1, max_length=96)
+    region: str = Field(pattern=r"^[A-Z]{2}$")
+    buildId: str = Field(pattern=r"^[0-9a-f]{32}$")
+    projectionVersion: int = Field(ge=1, le=9223372036854775807)
+    metricVersion: int = Field(ge=1, le=9223372036854775807)
+    scoreVersion: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    capturedAt: str = Field(pattern=r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$")
+    title: str = Field(min_length=1, max_length=1024)
+    category: str | None = Field(default=None, max_length=256)
+    price: SlotAmount
+    currency: str = Field(pattern=r"^[A-Z]{3}$")
+    source: str = Field(min_length=1, max_length=96)
+    sourceRef: str = Field(min_length=1, max_length=2048)
+    sales7d: int | None = None
+    trendScore: float | None = None
+
+    @field_validator("capturedAt")
+    @classmethod
+    def validate_capture_time(cls, value: str) -> str:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return value
+
+
 class ContentBrief(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -203,6 +229,7 @@ class ContentBrief(BaseModel):
     source: Literal["INPUT_REQUEST"]
     provider: str
     facts: dict[str, Any] = Field(default_factory=dict)
+    ranking_selection: RankingSelection | None = None
     rule_version: str | None = None
     retrieval_source: str | None = None
     corpus_version: str | None = None
@@ -237,6 +264,7 @@ class AgentInput(BaseModel):
     user_request: str = Field(min_length=1, max_length=4000)
     slot_updates: SlotUpdates = Field(default_factory=dict)
     candidate_source: CandidateSource | None = None
+    ranking_selection: RankingSelection | None = None
 
     @field_validator("user_request")
     @classmethod
@@ -317,6 +345,7 @@ class AgentState(TypedDict, total=False):
     market_choice: dict[str, Any]
     market_choices: dict[str, dict[str, Any]]
     candidate_source: dict[str, Any]
+    ranking_selection: dict[str, Any]
     rule_cache: dict[str, Any]
     data_versions: dict[str, Any]
     content_brief: dict[str, Any]

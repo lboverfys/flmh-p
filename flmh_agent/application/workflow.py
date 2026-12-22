@@ -501,6 +501,12 @@ def build_workflow(
                 issue = "商品与指定类目不符", ["product_id"]
             if not issue and active and not same_choice(active, bound):
                 issue = "商品事实与原选品依据不同，请刷新候选", ["product_id"]
+            ranking = state.get("ranking_selection")
+            if not issue and ranking and (
+                ranking["productId"] != bound["id"] or any(ranking.get(field) != bound.get(field)
+                    for field in ("title", "region", "source", "category", "price", "currency"))
+            ):
+                issue = "榜单点选时的商品或售价已变化，请重新核对榜单", ["product_id"]
             if issue:
                 return {"selected_product": {}, "product_results": [], "product_results_snapshot": "", "binding_cache": {},
                         "query_outcomes": {"product_detail": "MISSING_BINDING"}, "required_slots": issue[1],
@@ -645,6 +651,7 @@ def build_workflow(
             rule_cache = await load_evidence(state, query, rule_cache.get("key"), rule_cache.get("result"), budget)
             knowledge = rule_cache["result"]
         snapshot = _fingerprint({"product": state["decision_facts"], "request": requirements,
+                                 "ranking": state.get("ranking_selection"),
                                  "rule_version": RULE_VERSION, "draft": state.get("source_content_sha256"),
                                  "content_type": state["plan"]["content_type"], "target_language": effective_lang,
                                  "knowledge": knowledge})
@@ -658,7 +665,8 @@ def build_workflow(
             return {"error": "简报超过 4096 字符，请缩短需求后重新报价。", "required_slots": ["user_request"],
                     "content_brief": {}, "content_input_snapshot": ""}
         try:
-            brief = bind_brief(brief, state["decision_facts"], knowledge, state.get("source_content_sha256"))
+            brief = bind_brief(brief, state["decision_facts"], knowledge, state.get("source_content_sha256"),
+                               state.get("ranking_selection"))
         except ValueError as invalid:
             raise ReadFailure("TOOL_RESPONSE_INVALID:rule_evidence") from invalid
         return {"content_brief": brief.model_dump(mode="json"), "rule_cache": rule_cache,
@@ -720,6 +728,7 @@ def build_workflow(
             "corpusVersion": brief["corpus_version"], "retrievalSource": brief["retrieval_source"],
             "draftDigest": brief["draft_digest"], "evidence": brief["evidence"],
             "sourceTaskId": state.get("source_task_id"), "sourceRunId": state.get("source_run_id"),
+            **({"rankingSelection": brief["ranking_selection"]} if brief.get("ranking_selection") else {}),
         }
         quote_context = {"scope": scope, "reference": reference,
                          **({"budget_currency": budget_currency} if budget_currency else {})}
@@ -752,9 +761,14 @@ def build_workflow(
             raise ContentBusinessError(409, "QUOTE_REVISION_CONFLICT")
         snapshot = quote.get("snapshot") or {}
         verified = snapshot.get("reference") or {}
+        actual_facts = fact_reference(snapshot.get("product") or {})
+        expected_facts = brief["facts"]
+        if brief.get("ranking_selection"):
+            # The current publication may advance during quoting. The original entry must stay identical.
+            expected_facts = {**expected_facts, "buildId": actual_facts["buildId"]}
         if (not snapshot.get("inputDigest") or not snapshot.get("pricingVersion")
                 or snapshot.get("budgetCurrency") != quote.get("currency")
-                or fact_reference(snapshot.get("product") or {}) != brief["facts"]
+                or actual_facts != expected_facts or verified.get("rankingSelection") != brief.get("ranking_selection")
                 or any(verified.get(field) != reference[field] for field in
                        ("ruleVersion", "evidenceVersion", "corpusVersion", "retrievalSource", "draftDigest", "targetLanguage", "sourceTaskId", "sourceRunId"))):
             closed = await tools.invalidate_quote(scope, None)

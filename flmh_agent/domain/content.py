@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
-from flmh_agent.domain.models import ContentBrief
+from flmh_agent.domain.models import ContentBrief, RankingSelection
 
 
 RULE_VERSION = "marketing-claims-v2"
@@ -85,7 +85,7 @@ def traceable(facts: Mapping[str, Any]) -> bool:
 
 
 def bind_brief(brief: ContentBrief, facts: dict[str, Any], knowledge: Mapping[str, Any],
-               source_digest: str | None) -> ContentBrief:
+               source_digest: str | None, ranking: Mapping[str, Any] | None = None) -> ContentBrief:
     source = knowledge.get("source") or "BUILTIN_ONLY"
     corpus = knowledge.get("corpusVersion") or None
     chunks = knowledge.get("chunks", [])
@@ -109,6 +109,7 @@ def bind_brief(brief: ContentBrief, facts: dict[str, Any], knowledge: Mapping[st
     version = _evidence_digest([RULE_VERSION, source, corpus, *(item[key] for item in evidence for key in EVIDENCE_LIMITS)])
     return brief.model_copy(update={
         "facts": facts, "rule_version": RULE_VERSION, "evidence": evidence, "retrieval_source": source,
+        "ranking_selection": RankingSelection.model_validate(ranking) if ranking else None,
         "corpus_version": corpus, "evidence_version": version,
         "draft_digest": source_digest or hashlib.sha256(brief.body.strip().encode()).hexdigest(),
     })

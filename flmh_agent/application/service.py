@@ -83,7 +83,15 @@ class AgentApplication:
             "slot_updates": payload.slot_updates,
             "revision": 0,
         }
-        fingerprint_data = payload.model_dump(mode="json", exclude={"candidate_source"} if not payload.candidate_source else set())
+        if payload.ranking_selection:
+            ranking = payload.ranking_selection
+            slots = normalize_slots(payload.slot_updates)
+            if (payload.candidate_source or not payload.slot_updates.get("region")
+                    or ranking.productId != slots["product_id"] or ranking.region != slots["region"]):
+                raise ValueError("榜单引用必须与点选的商品和市场一致。")
+            state["ranking_selection"] = ranking.model_dump(mode="json")
+        omitted = {key for key in ("candidate_source", "ranking_selection") if getattr(payload, key) is None}
+        fingerprint_data = payload.model_dump(mode="json", exclude=omitted)
         if source is not None:
             state.update(source)
             fingerprint_data.update(source)
@@ -428,6 +436,8 @@ class AgentApplication:
                 return _snapshot_response(run_id, previous)
             state = {"run_id": run_id, "user_request": user_request, "slot_updates": updates, "budget_currency_override": currency,
                      "market_choice": choice, "market_choices": choices, "candidate_source": candidate_source,
+                     "ranking_selection": (values.get("ranking_selection", {}) if
+                         overrides.get("product_id") == values.get("ranking_selection", {}).get("productId") else {}),
                      "slot_overrides": inherited, "input_conflicts": sorted(conflicts),
                      "revision": revision.expected_revision + 1}
             fingerprint_input = {"user_request": user_request, "slot_updates": overrides}
@@ -616,6 +626,8 @@ class AgentApplication:
                 raise RunConflictError("原稿或核验依据已变化，请重新核对")
             raw_script = current["generatedContent"]
             source = {"source_run_id": run_id, "source_task_id": task_id, "source_content_sha256": digest}
+            if values.get("ranking_selection"):
+                source["ranking_selection"] = values["ranking_selection"]
             selected = dict(values.get("selected_product") or {})
             product_id = selected.get("id")
             if not product_id or current.get("productId") != product_id or req.get("product_id", product_id) != product_id:
@@ -1008,6 +1020,7 @@ def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
         "productDaily": values.get("product_daily", {}),
         "contentBrief": values.get("content_brief", {}),
         "decisionFacts": values.get("decision_facts", {}),
+        "rankingSelection": values.get("ranking_selection") or None,
         "marketDecision": values.get("market_decision", {}),
         "marketChoice": values.get("market_choice", {}).get("productId"),
         "marketChoices": {name: row["productId"] for name, row in values.get("market_choices", {}).items()},
@@ -1089,6 +1102,7 @@ def _checkpoint_gap(run_id: str, snapshot: Any) -> str | None:
         return "budget_max"
     if (not brief.get("body") or not brief.get("target_language") or not brief.get("draft_digest")
             or not brief.get("evidence_version") or not brief.get("facts") or brief["facts"] != state.get("decision_facts")
+            or (brief.get("ranking_selection") or {}) != (state.get("ranking_selection") or {})
             or not state.get("content_input_snapshot") or plan.get("content_type") != brief.get("content_type")):
         return "user_request"
     if pending == {"create_quote"}:
@@ -1102,6 +1116,7 @@ def _checkpoint_gap(run_id: str, snapshot: Any) -> str | None:
             or (frozen.get("reference") or {}).get("draftDigest") != brief["draft_digest"]
             or (frozen.get("reference") or {}).get("evidenceVersion") != brief["evidence_version"]
             or (frozen.get("reference") or {}).get("targetLanguage") != brief["target_language"]
+            or (frozen.get("reference") or {}).get("rankingSelection") != brief.get("ranking_selection")
             or plan.get("content_type") == "product_media" and not quote.get("inputFingerprint")):
         return "quote"
     if (text or media) and pending.intersection({"request_confirmation", "create_quote", "confirm_quote",
