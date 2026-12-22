@@ -385,7 +385,7 @@ def build_workflow(
         versions = await budget.run(tools.product_versions, kind="metadata")
         if type(versions.get("catalog")) is not int or versions["catalog"] < 0:
             raise ReadFailure("TOOL_RESPONSE_INVALID:versions")
-        key = _fingerprint({"dailyProductId": product_id, "catalog": versions["catalog"],
+        key = _fingerprint({"selection_rule": SELECTION_RULE, "dailyProductId": product_id, "catalog": versions["catalog"],
                             "filters": _dependencies(state, "product_daily")["product_daily"]})
         saved = state.get("binding_cache", {})
         if saved.get("key") == key:
@@ -517,7 +517,8 @@ def build_workflow(
             nonlocal bound, binding_cache
             if not state.get("slot_overrides", {}).get("region"):
                 return {"required_slots": ["region"], "error": "请补充点选商品的目标市场后再查询。"}
-            key = _fingerprint({"product": product_id, "region": slots["region"], "catalog": versions["catalog"],
+            key = _fingerprint({"selection_rule": SELECTION_RULE, "product": product_id, "region": slots["region"],
+                                "catalog": versions["catalog"],
                                 "limit": slots.get("product_max_price"), "currency": slots.get("product_currency"),
                                 "filters": [q for q in queries if q.get("region") == slots["region"] and q.get("tool_kind") == "product_search"]})
             saved = state.get("binding_cache", {})
