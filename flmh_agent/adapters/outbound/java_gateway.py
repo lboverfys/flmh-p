@@ -32,6 +32,8 @@ class JavaGatewayClient:
             params["keyword"] = query["keyword"]
         if query.get("category"):
             params["category"] = query["category"]
+        if query.get("currency"):
+            params["currency"] = query["currency"]
         if query.get("max_price") is not None:
             params["maxPrice"] = query["max_price"]
         return await self._request("GET", "/api/v1/products", params=params)

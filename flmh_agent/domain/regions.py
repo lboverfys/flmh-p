@@ -9,9 +9,33 @@ REGION_ALIASES = {
 _NAMES = "|".join(name for name in REGION_ALIASES if not name.isascii())
 _CODES = "|".join(sorted(set(REGION_ALIASES.values()) | {"UK", "USA"}, key=len, reverse=True))
 # Do not extract a market from a language tag, product identifier, currency code or brand name.
-REGION_NAME = (rf"(?:(?:{_NAMES})(?!语|文)|(?<![A-Za-z0-9_.-])(?<!商品)(?<!产品)"
+REGION_NAME = (rf"(?:(?:{_NAMES})(?!语|文|盾)|(?<![A-Za-z0-9_.-])(?<!商品)(?<!产品)"
                rf"(?<!product )(?<!Product )(?:{_CODES}|(?i:UK|USA))(?![A-Za-z0-9_.-]))")
 _REGION = re.compile(REGION_NAME)
+QUOTED = re.compile(r"""“[^”\n]*”|「[^」\n]*」|‘[^’\n]*’|"[^"\n]*"|(?<![a-zA-Z])'[^'\n]*'(?![a-zA-Z])""")
+LABELED_ID = re.compile(r"(?:(?:商品|产品)\s*(?:ID(?![A-Za-z0-9_-])|编号|标识)|product\s*ID(?![A-Za-z0-9_-]))"
+                        r"\s*[:：=]?\s*([A-Za-z0-9][A-Za-z0-9_.:-]{0,95})(?![A-Za-z0-9_.:-])", re.I)
+_MARKET_PREFIX = re.compile(r"(?:^|[，,；;。、/]|市场|地区|国家|站点|查询|搜索|查找|查看|对比|比较|推荐|选品|"
+                            r"改为|换成|改成|分别|以及|查|找|搜|看|在|为|给|和|与|及|到)\s*[:：=]?\s*$")
+
+
+def unquoted(text: str) -> str:
+    """Keep offsets for slicing the original request, including punctuation inside product names."""
+    return QUOTED.sub(lambda m: "\ufffc" * len(m[0]), text)
+
+
+def region_matches(text: str) -> list[re.Match]:
+    clean = LABELED_ID.sub(lambda m: " " * len(m[0]), unquoted(text))
+    result = []
+    for match in _REGION.finditer(clean):
+        if match[0].isascii():
+            before, after = clean[:match.start()], clean[match.end():]
+            if re.search(r"\d\s*$", before) or not (
+                _MARKET_PREFIX.search(before) or re.match(r"\s*(?:市场|地区|站点|站\b)", after)
+            ):
+                continue
+        result.append(match)
+    return result
 
 
 def canonical_region(value: str) -> str:
@@ -25,5 +49,4 @@ def canonical_region(value: str) -> str:
 
 
 def request_regions(text: str) -> list[str]:
-    clean = re.sub(r"(?:商品|产品|product)\s*(?:ID|编号|标识)\s*[:：=]?\s*[A-Za-z0-9_.:-]+", " ", text, flags=re.I)
-    return list(dict.fromkeys(canonical_region(match[0]) for match in _REGION.finditer(clean)))
+    return list(dict.fromkeys(canonical_region(match[0]) for match in region_matches(text)))

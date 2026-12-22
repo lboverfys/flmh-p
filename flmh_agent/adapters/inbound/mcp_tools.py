@@ -84,6 +84,7 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
         keyword: Annotated[str | None, Field(min_length=1, max_length=80)] = None,
         category: Annotated[str | None, Field(min_length=1, max_length=100)] = None,
         max_price: SlotAmount | None = None,
+        currency: Annotated[str | None, Field(pattern=r"^[A-Z]{3}$")] = None,
         limit: Annotated[int, Field(strict=True, ge=1, le=50)] = 20,
     ) -> dict[str, Any]:
         """Search product data from the Java product service."""
@@ -92,6 +93,7 @@ def create_mcp_server(settings: Settings | None = None, *, identity_verifier: Id
             "keyword": keyword or None,
             "category": category or None,
             "max_price": max_price,
+            "currency": currency,
             "limit": limit,
         })
 

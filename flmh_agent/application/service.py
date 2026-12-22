@@ -21,7 +21,9 @@ from flmh_agent.domain.models import AgentInput, AgentState, ConfirmationInput, 
 from flmh_agent.domain.media_production import (
     MEDIA_TERMINAL_STATUSES, MediaProductionRequest, explicit_media_options, matches_media_run, media_status,
 )
-from flmh_agent.domain.planning import explicit_revision_slots, find_budget_currency, revision_fields
+from flmh_agent.domain.planning import (
+    CONTENT_TERMS, PlanningClarification, conflicting_fields, explicit_revision_slots, money_fields, revision_fields,
+)
 from flmh_agent.domain.slots import default_language_for_region, normalize_slots, slot_patch
 from flmh_agent.domain.identity import UserIdentity, bind_identity, current_identity, run_resource_key
 from flmh_agent.domain.sessions import SessionCursor, SessionNotFoundError, SessionRecord, session_title
@@ -297,23 +299,43 @@ class AgentApplication:
                 raise ValueError("media_updates require an existing product_media plan")
             text = revision.user_request or ""
             plan = values.get("plan", {})
-            parsed = revision_fields(text, plan["create_content"]) if text and plan else {}
+            try:
+                parsed = revision_fields(text, plan["create_content"]) if text and plan else {}
+                creation = plan.get("create_content", False) if parsed else any(term in text for term in CONTENT_TERMS)
+                money = money_fields(text, creation) if text else {}
+                conflicts = conflicting_fields(text, revision.slot_updates, creation) if text else set()
+            except PlanningClarification as clarification:
+                # Reject an ambiguous edit without invalidating a still usable quote.
+                return {**_snapshot_response(run_id, previous), "status": "needs_input",
+                        "requiredSlots": clarification.fields, "error": str(clarification),
+                        "confirmationRequest": None, "quote": {}}
             rerun = bool(re.fullmatch(r"(?:请)?(?:重跑|重试)(?:失败的?)?(?:图片|视频|媒体|任务|节点|子图|流程)?[。！!]?", text))
             contextual_media_edit = bool(plan.get("content_type") == "product_media" and (
                 media or values.get("media_origin_run") or media_updates or revision.slot_updates or parsed or rerun
                 or text and re.search(r"改为|改成|修改为|修改成|调整为|调整成|提示词|时长|比例", text)
             ))
             if contextual_media_edit and text:
-                parsed = {**explicit_revision_slots(text), **parsed}
-                if "budget_max" in parsed and (unit := find_budget_currency(text)):
-                    parsed["budget_currency"] = unit
+                parsed = {**explicit_revision_slots(text), **money_fields(text, True), **parsed}
                 media_updates = {**explicit_media_options(text).model_dump(exclude_none=True), **media_updates}
                 if not (parsed or media_updates or revision.slot_updates or rerun):
                     raise ValueError("media revision requires explicit product, region, price, budget or media fields; arbitrary text is not a video prompt")
             user_request = values["user_request"] if parsed or contextual_media_edit else text or values["user_request"]
             supplied = {**parsed, **revision.slot_updates}
+            inherited = dict(values.get("slot_overrides", {}))
+            if user_request != values["user_request"]:
+                for amount, unit in (("product_max_price", "product_currency"), ("budget_max", "budget_currency")):
+                    if amount in money:
+                        inherited.pop(amount, None)
+                        inherited.pop(unit, None)
+            else:
+                conflicts.update(set(values.get("input_conflicts", [])) - supplied.keys())
             current_slots = values.get("slot_values", {})
             updates = slot_patch(current_slots, supplied)
+            for field in supplied:
+                if field in values.get("input_conflicts", []) or field in conflicts or (
+                    user_request != values["user_request"] and field not in inherited
+                ):
+                    updates[field] = normalize_slots(supplied)[field]
             if supplied.get("region") and not values.get("slot_overrides", {}).get("region") and (
                 updates.get("product_id") or current_slots.get("product_id") or "region" in values.get("required_slots", [])
             ):
@@ -342,7 +364,7 @@ class AgentApplication:
                 choice = {}
             if "product" in updates and current_slots.get("product_id") and "product_id" not in updates:
                 raise ValueError("更换搜索词时请清空原商品编号，或同时选择新编号")
-            overrides = {**values.get("slot_overrides", {}), **updates}
+            overrides = {**inherited, **updates}
             currency = values.get("budget_currency_override") if user_request == values["user_request"] else None
             if "budget_currency" in updates:
                 currency = updates["budget_currency"]
@@ -350,10 +372,11 @@ class AgentApplication:
                              or "quote" in values.get("required_slots", [])
                              or values.get("business_code") == "PRODUCT_FACTS_CHANGED")
             if (not needs_requote and user_request == values["user_request"] and not updates and not media_updates
+                    and conflicts == set(values.get("input_conflicts", []))
                     and not (media and rerun)):
                 return _snapshot_response(run_id, previous)
             state = {"run_id": run_id, "user_request": user_request, "slot_updates": updates, "budget_currency_override": currency,
-                     "market_choice": choice,
+                     "market_choice": choice, "slot_overrides": inherited, "input_conflicts": sorted(conflicts),
                      "revision": revision.expected_revision + 1}
             fingerprint_input = {"user_request": user_request, "slot_updates": overrides}
             if currency:
@@ -583,7 +606,7 @@ class AgentApplication:
             }
             slot_updates: dict[str, Any] = {"product_id": product_id, "region": region, "budget_max": budget_num,
                                             "budget_currency": budget_currency}
-            slot_updates.update(product_currency=selected.get("currency"), product_max_price=slots.get("product_max_price"))
+            slot_updates.update(product_currency=slots.get("product_currency"), product_max_price=slots.get("product_max_price"))
             requested_language = normalize_slots({"target_language": req.get("target_language")})["target_language"]
             slot_updates["target_language"] = (
                 requested_language or values.get("content_brief", {}).get("target_language")
@@ -998,6 +1021,12 @@ def _checkpoint_gap(run_id: str, snapshot: Any) -> str | None:
     slots = state.get("slot_values") or {}
     if not product.get("id") or slots.get("product_id") != product["id"] or slots.get("region") != product.get("region"):
         return "product_id"
+    if pending.intersection({"create_quote", "request_confirmation"}) and (
+        state.get("input_conflicts") or slots.get("product_max_price") is not None and (
+            "input_conflicts" not in state or slots.get("product_currency") != product.get("currency")
+        )
+    ):
+        return "product_currency"
     if plan.get("budget_max") is None or plan.get("budget_max") != slots.get("budget_max"):
         return "budget_max"
     if (not brief.get("body") or not brief.get("target_language") or not brief.get("draft_digest")

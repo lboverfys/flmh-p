@@ -20,10 +20,10 @@ from flmh_agent.domain.content import (
 )
 from flmh_agent.domain.media_production import MediaOptions, MediaProductionRequest, matches_media_run, media_status, summarize_media
 from flmh_agent.domain.models import AgentPlan, AgentState, ContentBrief, ProductQuery, ReadDecision
-from flmh_agent.domain.routing import execution_route, next_read
+from flmh_agent.domain.routing import execution_route, needs_candidates, next_read
 from flmh_agent.domain.planning import (
-    CREATOR_COUNT_TERMS, creative_requirements, explicit_product_id, find_product_currency, language_directives,
-    regional_currencies, request_amounts, requested_window,
+    CREATOR_COUNT_TERMS, PlanningClarification, conflicting_fields, creative_requirements, explicit_product_id,
+    language_directives, money_fields, requested_window,
 )
 from flmh_agent.domain.regions import request_regions
 from flmh_agent.domain.product_trend import compare_product_snapshots
@@ -50,6 +50,16 @@ def build_workflow(
     graph = StateGraph(AgentState)
 
     async def plan_request(state: AgentState) -> dict[str, Any]:
+        try:
+            return await resolve_plan(state)
+        except PlanningClarification as clarification:
+            overrides = {**state.get("slot_overrides", {}), **state.get("slot_updates", {})}
+            return {**stale_facts(), "slot_values": normalize_slots(overrides), "slot_overrides": overrides,
+                    "plan": {}, "slot_updates": {}, "required_slots": clarification.fields,
+                    "error": str(clarification), "query_failures": {}, "configuration_todos": [],
+                    "read_incomplete": False, "quote": {}, "budget_ok": False, "confirmation_request": {}}
+
+    async def resolve_plan(state: AgentState) -> dict[str, Any]:
         state = upgrade_slot_checkpoint(state)
         previous_plan = state.get("plan", {})
         previous_queries = previous_plan.get("queries", [])
@@ -79,6 +89,9 @@ def build_workflow(
             plan = AgentPlan.model_validate(previous_plan)
         else:
             plan = await planner.plan(state["user_request"], {k: v for k, v in overrides.items() if k != "region" or v})
+        conflicts = set(state.get("input_conflicts", []))
+        if not state.get("last_user_request") and not state.get("handoff_options"):
+            conflicts.update(conflicting_fields(state["user_request"], updates, plan.create_content))
         direct_id = plan.product_detail_id or plan.product_history_id or plan.product_daily_id
         only_ids = bool(plan.queries) and all(query.product_id for query in plan.queries)
         supplied_id = explicit_product_id(state["user_request"], overrides)
@@ -100,13 +113,12 @@ def build_workflow(
         choice = state.get("market_choice") or {}
         if (choice and choice.get("productId") == effective.get("product_id")
                 and choice.get("region") == effective.get("region")):
-            effective.setdefault("product_currency", choice["facts"]["currency"])
-            effective.setdefault("product_max_price", choice["query"].get("max_price"))
             effective.setdefault("product", choice["query"].get("keyword"))
         if direct_id or only_ids:
             # A direct ID lookup has no catalog filter from which to recover an explicit unit-price cap.
-            amounts = request_amounts(state["user_request"], plan.create_content)
+            amounts = money_fields(state["user_request"], plan.create_content)
             effective.setdefault("product_max_price", amounts.get("product_max_price"))
+            effective.setdefault("product_currency", amounts.get("product_currency"))
             if not plan.create_content:
                 effective.setdefault("region", None)
         if only_ids:
@@ -136,11 +148,11 @@ def build_workflow(
                       and q.get("max_price") is not None]
             price = min(branch) if branch else None
         effective.setdefault("product_max_price", price)
-        scoped_currency = regional_currencies(state["user_request"], plan.create_content)
-        if scoped_currency:
-            effective.setdefault("product_currency", scoped_currency.get(effective.get("region")))
-        else:
-            effective.setdefault("product_currency", find_product_currency(state["user_request"], create_content=plan.create_content))
+        units = {q.currency for q in plan.queries if q.tool_kind == "product_search"
+                 and (not effective.get("product_id") or q.region == effective.get("region"))}
+        effective.setdefault("product_currency", next(iter(units)) if len(units) == 1 else None)
+        for field in conflicts:
+            effective[field] = None
         slots, changed = slot_changes(state.get("slot_values"), normalize_slots(effective))
         if local_prices != previous_local_prices:
             changed.add("product_max_price")
@@ -165,6 +177,7 @@ def build_workflow(
             "slot_values": slots,
             "slot_overrides": overrides,
             "slot_updates": {},
+            "input_conflicts": sorted(conflicts),
             "slot_versions": versions,
             "invalidated": [name for name in INVALIDATION_ORDER if name in invalidated],
             "slot_version": int(state.get("slot_version", 0)) + int(bool(changed)),
@@ -219,7 +232,14 @@ def build_workflow(
             result["execution_batches"] = []
             result["product_results_snapshot"] = ""
             result["data_versions"] = {}
-        if (plan.queries or direct_id) and "region" in explicit and not explicit["region"]:
+        if conflicts:
+            result.update(required_slots=sorted(conflicts),
+                          error="本次填写的字段与需求文字冲突，请明确" + "、".join(sorted(conflicts)) + "。尚未报价。")
+        elif any(q.max_price is not None and not q.currency for q in plan.queries) or (
+            slots["product_max_price"] is not None and not slots["product_currency"] and (direct_id or only_ids)
+        ):
+            result.update(required_slots=["product_currency"], error="请明确每个商品单价上限的币种，不能按商品币种猜测。尚未报价。")
+        elif (plan.queries or direct_id) and "region" in explicit and not explicit["region"]:
             result.update(required_slots=["region"], error="已清空目标市场，请指定新市场后再查询。")
         elif (direct_id or plan.queries and all(q.product_id for q in plan.queries)) and (
             "product_id" in explicit and not explicit["product_id"]
@@ -286,7 +306,7 @@ def build_workflow(
         if slots.get("product_max_price") is not None and not slots.get("product_currency"):
             return {"required_slots": ["product_currency"], "error": "请指定商品单价的币种。", name: {}}
         if issue := binding_issue(product, slots):
-            return {**missing_product(name), "error": f"{issue}，请重新选择商品。"}
+            return {**missing_product(name), "required_slots": issue[1], "error": f"{issue[0]}，请核对条件或重新选择商品。"}
         return None
 
     async def read_product_history(state: AgentState, budget: ReadBudget) -> dict[str, Any]:
@@ -408,24 +428,18 @@ def build_workflow(
         adaptive = state.get("execution_route", {}).get("mode") == "REACT"
         if adaptive and len(queries) < 2:
             return {"required_slots": ["user_request"], "error": "请明确条件所需的只读查询和命中后的动作。"}
+        compare = needs_candidates(queries, state["user_request"], state["plan"]["create_content"])
         single_read = (len(queries) == 1 and not product_id and not state["plan"]["create_content"]
                        and not state["plan"].get("knowledge_query")
-                       and (queries[0].get("tool_kind") == "product_ranking" or queries[0].get("product_id")))
+                       and (not compare or queries[0].get("tool_kind") == "product_ranking" or queries[0].get("product_id")))
         versions = {} if single_read else dict(await budget.run(tools.product_versions, kind="metadata"))
         if not single_read and any(type(versions.get(key)) is not int or versions[key] < 0 for key in ("catalog", "ranking")):
             raise ReadFailure("TOOL_RESPONSE_INVALID:versions")
         if any(q.get("tool_kind") in {"product_trend", "product_search"} for q in queries):
             versions["utcDate"] = datetime.now(timezone.utc).date().isoformat()
-        active_region = state.get("slot_overrides", {}).get("region")
-        explicit_currency = "product_currency" in state.get("slot_overrides", {})
-        currencies = regional_currencies(state["user_request"], state["plan"]["create_content"])
-        if active_region and (product_id or explicit_currency):
-            currencies[active_region] = slots.get("product_currency")
-        elif explicit_currency:
-            currencies = {}
         days = requested_window(state["user_request"]) or next((q["trend_days"] for q in queries if q.get("trend_days")), 30)
         snapshot = _fingerprint({"queries": queries, "days": days, "condition": state["user_request"] if adaptive else None,
-                                 "product_id": product_id, "versions": versions, "currencies": currencies,
+                                 "product_id": product_id, "versions": versions, "compare": compare,
                                  "region": slots.get("region"), "currency": slots.get("product_currency"),
                                  "limit": slots.get("product_max_price")})
         if (not single_read and not adaptive and state.get("product_results") and state.get("product_results_snapshot") == snapshot
@@ -459,12 +473,12 @@ def build_workflow(
             issue = binding_issue(bound, {**slots, "product_max_price": limit})
             categories = {q["category"] for q in queries if q.get("region") == slots["region"] and q.get("category")}
             if not issue and categories and categories != {bound.get("category")}:
-                issue = "商品与指定类目不符"
+                issue = "商品与指定类目不符", ["product_id"]
             choice = state.get("market_choice")
             if not issue and choice:
                 if (not same_choice(choice, bound)
                         or choice["metrics"]["endExclusive"] != versions.get("utcDate")):
-                    issue = "选品事实或统计窗口已变化，请清空编号并刷新候选"
+                    issue = "选品事实或统计窗口已变化，请清空编号并刷新候选", ["product_id"]
                 elif choice["versions"]["catalog"] != versions["catalog"]:
                     # Identity reviews and creator evidence can change without a new product metric.
                     query = choice["query"]
@@ -478,10 +492,11 @@ def build_workflow(
                                      and row["region"] == slots["region"] and row["eligible"]), None)
                     if (not eligible or eligible["identity"] != choice["identity"]
                             or eligible["facts"] != choice["facts"] or eligible["metrics"] != choice["metrics"]):
-                        issue = "所选商品的可比依据或指标已变化，请清空编号并刷新候选"
+                        issue = "所选商品的可比依据或指标已变化，请清空编号并刷新候选", ["product_id"]
             if issue:
                 return {"selected_product": {}, "product_results": [], "product_results_snapshot": "", "binding_cache": {},
-                        "query_outcomes": {"product_detail": "MISSING_BINDING"}, "required_slots": ["product_id"], "error": f"{issue}，请重新选择商品。尚未报价。"}
+                        "query_outcomes": {"product_detail": "MISSING_BINDING"}, "required_slots": issue[1],
+                        "error": f"{issue[0]}，请核对条件或重新选择商品。尚未报价。"}
             binding_cache = {"key": key, "product": bound}
         batches: list[list[str]] = []
         decisions: list[dict[str, str]] = []
@@ -504,8 +519,8 @@ def build_workflow(
 
         raw_results, cache, reused, failures = await _layered_search(
             queries, tools, {} if single_read else state.get("query_cache", {}), budget=budget, repairs=repairs, statuses=statuses,
-            batches_out=batches, bound=bound, decide=decide if adaptive else None, selection={"currency": slots.get("product_currency"),
-                "currencies": currencies, "versions": versions, "binding": binding_cache.get("key"),
+            batches_out=batches, bound=bound, decide=decide if adaptive else None, selection={
+                "versions": versions, "binding": binding_cache.get("key"), "compare": compare,
                 "days": days})
         catalog_results: list[dict[str, Any]] = []
         trends: dict[str, Any] = {}
@@ -573,7 +588,7 @@ def build_workflow(
                          if product.get("id") == product_id), None)
         issue = binding_issue(selected, state["slot_values"])
         if issue:
-            return {"required_slots": ["product_id"], "error": f"{issue}，请重新选择商品。尚未报价。"}
+            return {"required_slots": issue[1], "error": f"{issue[0]}，请核对条件或重新选择商品。尚未报价。"}
         facts = fact_reference(selected)
         if state["plan"]["create_content"]:
             if not traceable(facts):
@@ -1145,7 +1160,7 @@ def _validate_media_revision_quote(quote: Mapping[str, Any], origin: Mapping[str
 
 def _catalog_arguments(query: dict[str, Any], completed: Mapping[str, dict[str, Any]]) -> dict[str, Any]:
     kind = query.get("tool_kind") or ("product_ranking" if query.get("ranking_limit") is not None else "product_search")
-    arguments = {key: query[key] for key in ("keyword", "category", "region", "max_price", "ranking_limit")
+    arguments = {key: query[key] for key in ("keyword", "category", "region", "max_price", "currency", "ranking_limit")
                  if query.get(key) is not None}
     source_query = query.get("category_from_query")
     if source_query is not None:
@@ -1160,7 +1175,7 @@ def _catalog_arguments(query: dict[str, Any], completed: Mapping[str, dict[str, 
         arguments["category"] = categories.pop()
     try:
         return ProductQuery.model_validate({**arguments, "tool_kind": kind}).model_dump(
-            include={"tool_kind", "region", "keyword", "category", "max_price", "ranking_limit"}, exclude_none=True)
+            include={"tool_kind", "region", "keyword", "category", "max_price", "currency", "ranking_limit"}, exclude_none=True)
     except ValidationError as error:
         if source_query is not None:
             raise ValueError("CATEGORY_BINDING_CATEGORY_INVALID") from error
@@ -1248,12 +1263,10 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
             except ValueError as exc:
                 invalid[name] = exc
                 continue
-            market = (selection and arguments["tool_kind"] == "product_search"
+            market = (selection and selection["compare"] and arguments["tool_kind"] == "product_search"
                       and (arguments.get("keyword") or arguments.get("category")))
             if market:
-                region = arguments["region"]
-                currency = selection["currencies"].get(region) if selection["currencies"] else selection["currency"]
-                arguments.update(query_id=name, currency=currency)
+                arguments.update(query_id=name, currency=query.get("currency"))
             key = cache_key(query, arguments=arguments, days=selection["days"] if market else None)
             catalog[name] = arguments, key
             if market and key not in previous:
@@ -1396,10 +1409,12 @@ def _bind_plan_slots(plan: AgentPlan, explicit: dict[str, Any], *, currency: str
                      previous_region: str | None = None) -> AgentPlan:
     markets = list(dict.fromkeys(q.region for q in plan.queries if q.region))
     market = explicit.get("region")
+    if not market and any(q.query_id == "alternative" and q.depends_on == ["primary"] for q in plan.queries):
+        market = plan.queries[0].region
     # A selection targets its own branch. Moving that branch keeps other markets and their local caps intact.
     moved = previous_region if previous_region in markets else next(iter(markets), None)
     fields = {field: explicit[slot] for slot, field in (
-        ("product", "keyword"), ("product_max_price", "max_price")) if slot in explicit}
+        ("product", "keyword"), ("product_max_price", "max_price"), ("product_currency", "currency")) if slot in explicit}
     queries = []
     for query in plan.queries:
         region = query.region
@@ -1407,10 +1422,10 @@ def _bind_plan_slots(plan: AgentPlan, explicit: dict[str, Any], *, currency: str
             region = market
         overrides = {"region": region}
         if query.tool_kind == "product_search":
-            if not market or market == region:
+            if (not market or market == region) and not (
+                query.query_id == "alternative" and query.depends_on == ["primary"] and market == plan.queries[0].region
+            ):
                 overrides.update(fields)
-            elif not explicit.get("product_id") and "keyword" in fields:
-                overrides["keyword"] = fields["keyword"]
         elif query.product_id and explicit.get("product_id") and (not market or not region or market == region):
             overrides["product_id"] = explicit["product_id"]
         queries.append({**query.model_dump(), **overrides})

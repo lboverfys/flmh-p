@@ -59,6 +59,8 @@ class CandidateFilter(BaseModel):
     def model_post_init(self, __context: Any) -> None:
         if not (self.term or "").strip() and not (self.category or "").strip():
             raise ValueError("candidate search requires a term or category")
+        if self.max_price is not None and not self.currency:
+            raise ValueError("candidate price limit requires an explicit currency")
 
 
 class ProductQuery(BaseModel):
@@ -70,6 +72,7 @@ class ProductQuery(BaseModel):
     keyword: str | None = Field(default=None, min_length=1, max_length=80)
     category: str | None = Field(default=None, min_length=1, max_length=100)
     max_price: SlotAmount | None = None
+    currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
     product_id: str | None = Field(default=None, min_length=1, max_length=96)
     product_id_from_query: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
     trend_days: int | None = Field(default=None, strict=True, ge=1, le=90)
@@ -86,7 +89,7 @@ class ProductQuery(BaseModel):
         if (self.tool_kind == "product_ranking") != (self.ranking_limit is not None):
             raise ValueError("ranking_limit is required exclusively for product_ranking")
         if self.ranking_limit is not None and any(
-            x is not None for x in (self.keyword, self.category, self.max_price, self.category_from_query, self.product_id, self.product_id_from_query)
+            x is not None for x in (self.keyword, self.category, self.max_price, self.currency, self.category_from_query, self.product_id, self.product_id_from_query)
         ):
             raise ValueError("the ranking index accepts region and limit, not catalog filters")
         if self.category_from_query is not None:
@@ -106,7 +109,7 @@ class ProductQuery(BaseModel):
         if self.tool_kind in {"product_search", "product_ranking"}:
             if self.product_id is not None or self.product_id_from_query is not None:
                 raise ValueError("a catalog query cannot bind a product identifier")
-        elif any(value is not None for value in (self.keyword, self.max_price, self.category, self.category_from_query)):
+        elif any(value is not None for value in (self.keyword, self.max_price, self.currency, self.category, self.category_from_query)):
             raise ValueError("trend and creator queries only accept an identifier binding")
         if self.tool_kind != "product_trend" and self.trend_days is not None:
             raise ValueError("trend_days requires product_trend")
@@ -330,6 +333,7 @@ class AgentState(TypedDict, total=False):
     revision: int
     slot_versions: dict[str, int]
     slot_overrides: dict[str, Any]
+    input_conflicts: list[str]
     budget_currency_override: str | None
     last_user_request: str
     query_cache: dict[str, dict[str, Any]]

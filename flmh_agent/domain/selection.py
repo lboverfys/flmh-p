@@ -10,28 +10,28 @@ import unicodedata
 from .content import traceable
 
 
-def binding_issue(product: Any, slots: Mapping[str, Any]) -> str | None:
+def binding_issue(product: Any, slots: Mapping[str, Any]) -> tuple[str, list[str]] | None:
     if not isinstance(product, Mapping) or product.get("id") != slots["product_id"]:
-        return "指定商品不存在或编号不符"
+        return "指定商品不存在或编号不符", ["product_id"]
     if not slots.get("region") or product.get("region") != slots["region"]:
-        return "商品不属于指定市场"
+        return "商品不属于指定市场", ["product_id", "region"]
     if product.get("offShelf") is not False:
-        return "商品已下架或在售状态未知"
+        return "商品已下架或在售状态未知", ["product_id"]
     currency = product.get("currency")
     if not isinstance(currency, str) or not re.fullmatch("[A-Z]{3}", currency):
-        return "商品币种未知"
+        return "商品币种未知", ["product_id"]
     if slots.get("product_currency") and currency != slots["product_currency"]:
-        return "商品币种与指定币种不符，无法直接比较"
+        return "商品币种与指定币种不符，无法直接比较", ["product_currency", "product_id"]
     price = _price(product.get("price"))
     if price is None:
-        return "商品单价未知或无效"
+        return "商品单价未知或无效", ["product_id"]
     limit = slots.get("product_max_price")
     if limit is not None and not slots.get("product_currency"):
-        return "请明确商品单价上限的币种"
+        return "请明确商品单价上限的币种", ["product_currency"]
     if limit is not None and price > Decimal(str(limit)):
-        return "商品单价超过上限"
+        return "商品单价超过上限", ["product_max_price", "product_id"]
     if not isinstance(product.get("title"), str) or not product["title"].strip():
-        return "商品标题缺失"
+        return "商品标题缺失", ["product_id"]
     return None
 
 

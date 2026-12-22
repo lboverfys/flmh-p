@@ -11,7 +11,7 @@ from flmh_agent.domain.models import AgentPlan, PlanResponse, ReadDecision
 from flmh_agent.domain.identity import current_identity
 from flmh_agent.domain.planning import (
     explicit_product_id, find_budget_currency, find_daily_product_id, find_detail_product_id,
-    find_history_product_id, original_query_terms, request_amounts,
+    find_history_product_id, original_query_terms, PlanningClarification, request_amounts,
 )
 
 
@@ -141,7 +141,7 @@ class ModelGatewayPlanner:
                         "content_type, target_language, budget_max, budget_currency, media_options, analysis_question, knowledge_query, product_history_id, product_detail_id, product_daily_id}。"
                         f"商品流程中 queries 为 1 至 {max_queries} 条商品或趋势/达人查询，"
                         "analysis_question=null；BI 分析流程中 queries=[] 且 analysis_question 为原始分析问题。"
-                        "商品查询字段为 region、keyword、category、max_price，以及可选的 tool_kind（product_search/product_ranking/product_trend/product_creators）、query_id、depends_on、category_from_query、product_id、product_id_from_query、trend_days、creator_limit；"
+                        "商品查询字段为 region、keyword、category、max_price、currency（商品限价币种），以及可选的 tool_kind（product_search/product_ranking/product_trend/product_creators）、query_id、depends_on、category_from_query、product_id、product_id_from_query、trend_days、creator_limit；"
                         "查地区商品榜单时给该条查询 ranking_limit（1到50），不带目录筛选；查询某商品的关联达人数用 product_history_id，只返回计数观测，不提供达人名单。"
                         "条件查询先列出判断条件的首个查询，再列出可能需要的只读分支与直接依赖，各自使用唯一 query_id。"
                         "depends_on 只可引用本计划已有 query_id，依赖必须无环；互不依赖的查询将并行执行。"
@@ -176,16 +176,17 @@ class ModelGatewayPlanner:
             ],
         )
         raw = _json_content(response["content"])
+        if isinstance(raw.get("queries"), list) and len(raw["queries"]) > max_queries:
+            raise PlanningClarification(f"规划超出 {max_queries} 个查询节点，请缩小范围。")
         plan = PlanResponse.model_validate(raw)
-        if len(plan.queries) > max_queries:
-            raise ValueError("model exceeded the configured query limit")
         bound_id = explicit_product_id(user_request, slots)
         if any(query.product_id is not None and query.product_id != bound_id for query in plan.queries):
             raise ValueError("a model may not invent a product identifier")
         currency = find_budget_currency(user_request, create_content=plan.create_content)
         amounts = request_amounts(user_request, plan.create_content)
         budget = slots.get("budget_max", amounts.get("budget_max"))
-        queries = original_query_terms(user_request, slots, plan.queries, plan.create_content)
+        queries = original_query_terms(user_request, slots, plan.queries, plan.create_content,
+                                       getattr(settings, "agent_default_region", "US"))
         plan = plan.model_copy(update={"budget_currency": currency, "budget_max": budget, "queries": queries})
         if plan.create_content != (plan.content_type in {"product_script", "product_media"}):
             raise ValueError("model plan has inconsistent content_type")

@@ -8,9 +8,9 @@ from typing import Any, Protocol
 from .models import AgentPlan, ProductQuery, ReadDecision
 from .planning import (
     CONTENT_TERMS, CREATOR_COUNT_TERMS, CREATOR_QUERY_TERMS, DAILY_TERMS, HISTORY_TERMS,
-    RAG_INTENT_TERMS, Planner, RuleBasedPlanner, explicit_product_id, requested_window, wants_trend,
+    RAG_INTENT_TERMS, Planner, PlanningClarification, RuleBasedPlanner, explicit_product_id, requested_window, wants_trend,
 )
-from .regions import request_regions
+from .regions import request_regions, unquoted
 
 _CONDITIONAL = re.compile(r"如果|若(?:有|无|没|是|销量|价格|趋势|查询|上涨|下降)|否则|视结果|根据.{0,18}(?:结果|走势|情况).{0,8}(?:决定|选择|再查)|\b(?:if|otherwise)\b", re.I)
 _EMPTY_ALTERNATIVE = re.compile(
@@ -34,8 +34,9 @@ class AdaptivePlanner:
     async def plan(self, user_request: str, slots: Mapping[str, object]) -> AgentPlan:
         text = user_request.strip()
         identifier = explicit_product_id(text, slots)
-        content = any(term in text for term in CONTENT_TERMS)
-        conditional = bool(_CONDITIONAL.search(text) or _EMPTY_ALTERNATIVE.search(text))
+        instructions = unquoted(text)
+        content = any(term in instructions for term in CONTENT_TERMS)
+        conditional = bool(_CONDITIONAL.search(instructions) or _EMPTY_ALTERNATIVE.search(instructions))
         # A labelled identifier is authoritative. Descriptive words and IDs are never interchangeable.
         if identifier and not conditional and not content and not any(term in text for term in RAG_INTENT_TERMS):
             if any(term in text.casefold() for term in (*DAILY_TERMS, *CREATOR_COUNT_TERMS)):
@@ -55,26 +56,39 @@ class AdaptivePlanner:
                     reads.append(ProductQuery(tool_kind="product_creators", product_id=identifier, creator_limit=20))
                 return AgentPlan(summary="按明确编号读取商品关联数据。", queries=reads,
                                  create_content=False, content_type="", source="RULES")
-        if not content and not identifier and not slots.get("product"):
-            parts = _EMPTY_ALTERNATIVE.split(text, maxsplit=1)
+        branch = _EMPTY_ALTERNATIVE.search(instructions)
+        if branch and not content and not identifier:
+            parts = [text[:branch.start()], text[branch.end():]]
             if len(parts) == 2 and all(parts):
                 first = await self.rules.plan(parts[0], slots)
                 if len(first.queries) == 1 and first.queries[0].tool_kind == "product_search":
                     primary = first.queries[0]
-                    other = dict(slots)
+                    other = {}
                     if not request_regions(parts[1]):
-                        other.setdefault("region", primary.region)
-                    if primary.max_price is not None:
-                        other.setdefault("product_max_price", primary.max_price)
-                    second = await self.rules.plan(parts[1], other)
+                        other["region"] = primary.region
+                    inherit = re.search(r"(?:沿用|保持|同样的?)(?:原)?(?:限价|单价上限)", unquoted(parts[1]))
+                    unlimited = re.search(r"不限价|不设(?:单价)?上限", unquoted(parts[1]))
+                    clause = parts[1]
+                    if marker := inherit or unlimited:
+                        clause = clause[:marker.start()] + clause[marker.end():]
+                    second = await self.rules.plan(clause.strip() or "商品", other)
                     if len(second.queries) == 1 and second.queries[0].tool_kind == "product_search":
                         fallback = second.queries[0]
-                        if not fallback.keyword and primary.keyword:
+                        if self.rules.max_queries < 2:
+                            raise PlanningClarification("当前查询上限不足以执行两个条件分支，请缩小范围。")
+                        if not primary.keyword:
+                            raise PlanningClarification("请明确首选商品检索词。", "product")
+                        if primary.max_price is not None and fallback.max_price is None and not unlimited:
+                            if not inherit or fallback.region != primary.region:
+                                raise PlanningClarification("请明确备用市场的限价和币种，或注明不限价。")
+                            fallback = fallback.model_copy(update={"max_price": primary.max_price, "currency": primary.currency})
+                        if not fallback.keyword:
                             fallback = fallback.model_copy(update={"keyword": primary.keyword})
                         return AgentPlan(summary="首个查询没有合格结果时再查询指定备选项。",
                                          queries=[primary.model_copy(update={"query_id": "primary"}),
                                                   fallback.model_copy(update={"query_id": "alternative", "depends_on": ["primary"]})],
                                          create_content=False, content_type="", source="RULES")
+            raise PlanningClarification("请分别说明首选和备用市场的商品及条件。")
         if not self.model and conditional and not content and (_HAS_MATCH.search(text) or _GROWTH.search(text)):
             initial = re.split(r"[,，;；]?\s*(?:如果|若)", text, maxsplit=1)[0].strip()
             if initial:
@@ -85,7 +99,9 @@ class AdaptivePlanner:
                 if any(t in text for t in CREATOR_QUERY_TERMS):
                     suffix += "关联达人"
                 return await self.rules.plan(initial + suffix, slots)
-        if not self.model or (identifier and not conditional):
+        if not self.model or (identifier and not conditional) or (
+            not conditional and len(request_regions(text)) > 1 and not re.search(r"同类|品类|类目", instructions)
+        ):
             return await self.rules.plan(text, slots)
         simple = not conditional and not content and len(request_regions(text)) <= 1 and (
             "商品榜单" in text or _SIMPLE_SEARCH.fullmatch(text)
@@ -101,7 +117,13 @@ class AdaptivePlanner:
         return await self.model.plan(text, slots)
 
 
+def needs_candidates(queries: list[dict[str, Any]], request: str, create_content: bool) -> bool:
+    return (create_content or len(queries) > 1
+            or bool(re.search(r"选品|挑选|对比|比较|推荐|同款|同类|达人覆盖|增速|增长率|涨幅", unquoted(request))))
+
+
 def execution_route(plan: AgentPlan, request: str) -> dict[str, str]:
+    request = unquoted(request)
     if plan.queries and (_CONDITIONAL.search(request) or _EMPTY_ALTERNATIVE.search(request)):
         return {"mode": "REACT", "reason": "后续只读查询取决于实际观测，每次只选择一个已校验的动作。"}
     if plan.queries and all(q.product_id and q.region for q in plan.queries):

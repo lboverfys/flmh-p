@@ -75,7 +75,8 @@ class McpProductContentAdapter:
             return await self._call("product_ranking", {"region": query["region"], "limit": query["ranking_limit"]})
         if kind != "product_search":
             raise ValueError(f"unexpected catalog tool: {kind}")
-        return await self._call("product_search", {key: value for key, value in query.items() if key in {"region", "keyword", "category", "max_price"}})
+        return await self._call("product_search", {key: value for key, value in query.items()
+                                                   if key in {"region", "keyword", "category", "max_price", "currency"}})
 
     async def get_creator_observations(self, product_id: str) -> dict[str, Any]:
         return await self._call("product_creator_observations", {"product_id": product_id})
