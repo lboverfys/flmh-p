@@ -656,7 +656,7 @@ def build_workflow(
                                  "content_type": state["plan"]["content_type"], "target_language": effective_lang,
                                  "knowledge": knowledge})
         previous = state.get("content_brief")
-        if previous and state.get("content_input_snapshot") == snapshot:
+        if previous and previous.get("rule_version") == RULE_VERSION and state.get("content_input_snapshot") == snapshot:
             return {}
         brief = build_content_request(
             state["selected_product"], requirements, state["plan"]["content_type"], target_language=effective_lang

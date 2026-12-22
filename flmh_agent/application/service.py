@@ -15,7 +15,7 @@ from langgraph.graph import START
 
 from flmh_agent.application.workflow import build_workflow, selected_query_region, upgrade_slot_checkpoint
 from flmh_agent.config import Settings
-from flmh_agent.domain.content import ContentBusinessError, approved_draft_digest, matches_text_task
+from flmh_agent.domain.content import RULE_VERSION, ContentBusinessError, approved_draft_digest, matches_text_task
 from flmh_agent.domain.market import choose_market_product
 from flmh_agent.domain.models import AgentInput, AgentState, ConfirmationInput, MediaHandoff, RevisionInput
 from flmh_agent.domain.media_production import (
@@ -428,6 +428,7 @@ class AgentApplication:
             if "budget_currency" in updates:
                 currency = updates["budget_currency"]
             needs_requote = (bool(values.get("quote")) and not media and not _valid_pending_quote(values, run_id)
+                             or bool(values.get("content_brief")) and not media and values["content_brief"].get("rule_version") != RULE_VERSION
                              or "quote" in values.get("required_slots", [])
                              or values.get("business_code") == "PRODUCT_FACTS_CHANGED")
             if (not needs_requote and user_request == values["user_request"] and not updates and not media_updates
@@ -1100,6 +1101,8 @@ def _checkpoint_gap(run_id: str, snapshot: Any) -> str | None:
         return "product_id"
     if plan.get("budget_max") is None or plan.get("budget_max") != slots.get("budget_max"):
         return "budget_max"
+    if pending.intersection({"create_quote", "request_confirmation"}) and brief.get("rule_version") != RULE_VERSION:
+        return "quote"
     if (not brief.get("body") or not brief.get("target_language") or not brief.get("draft_digest")
             or not brief.get("evidence_version") or not brief.get("facts") or brief["facts"] != state.get("decision_facts")
             or (brief.get("ranking_selection") or {}) != (state.get("ranking_selection") or {})
@@ -1114,6 +1117,7 @@ def _checkpoint_gap(run_id: str, snapshot: Any) -> str | None:
             or not quote.get("quoteId") or quote.get("scope") != scope or quote.get("productId") != product["id"]
             or quote.get("quoteId") != state.get("idempotency_key")
             or (frozen.get("reference") or {}).get("draftDigest") != brief["draft_digest"]
+            or (frozen.get("reference") or {}).get("ruleVersion") != brief.get("rule_version")
             or (frozen.get("reference") or {}).get("evidenceVersion") != brief["evidence_version"]
             or (frozen.get("reference") or {}).get("targetLanguage") != brief["target_language"]
             or (frozen.get("reference") or {}).get("rankingSelection") != brief.get("ranking_selection")
