@@ -223,11 +223,20 @@ class SlotUpdates(TypedDict, total=False):
     budget_currency: str | None
 
 
+class CandidateSource(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    run_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+    revision: int = Field(ge=0)
+    query_id: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+
+
 class AgentInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     user_request: str = Field(min_length=1, max_length=4000)
     slot_updates: SlotUpdates = Field(default_factory=dict)
+    candidate_source: CandidateSource | None = None
 
     @field_validator("user_request")
     @classmethod
@@ -269,6 +278,7 @@ class RevisionInput(BaseModel):
     expected_revision: int = Field(strict=True, ge=0)
     user_request: str | None = Field(default=None, min_length=1, max_length=4000)
     slot_updates: SlotUpdates = Field(default_factory=dict)
+    candidate_query_id: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
     media_updates: MediaOptions = Field(default_factory=MediaOptions)
 
     @field_validator("user_request")
@@ -305,6 +315,8 @@ class AgentState(TypedDict, total=False):
     decision_facts: dict[str, Any]
     market_decision: dict[str, Any]
     market_choice: dict[str, Any]
+    market_choices: dict[str, dict[str, Any]]
+    candidate_source: dict[str, Any]
     rule_cache: dict[str, Any]
     data_versions: dict[str, Any]
     content_brief: dict[str, Any]

@@ -7,9 +7,10 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
 from .content import fact_reference
+from .regions import unquoted
 from .selection import compare_candidates, identify_variants, screen_candidate
 
-RULE_VERSION = "market-selection-v1"
+RULE_VERSION = "market-selection-v2"
 
 
 def _check_window(metrics: Mapping[str, Any], cutoff: datetime, days: int) -> None:
@@ -47,7 +48,14 @@ def _check_window(metrics: Mapping[str, Any], cutoff: datetime, days: int) -> No
             raise ValueError("creator coverage lacks a consistent active population")
 
 
-def candidate_group(query: dict[str, Any], batch: Mapping[str, Any], index: int, days: int) -> dict[str, Any]:
+def required_metrics(request: str) -> list[str]:
+    text = unquoted(request)
+    return [name for name, terms in (("coverage", ("达人覆盖",)), ("growth", ("增长率", "增速", "涨幅")))
+            if any(term in text for term in terms)]
+
+
+def candidate_group(query: dict[str, Any], batch: Mapping[str, Any], index: int, days: int,
+                    required: list[str]) -> dict[str, Any]:
     as_of = batch["asOf"]
     cutoff = datetime.fromisoformat(as_of.replace("Z", "+00:00"))
     group = batch["groups"][index]
@@ -68,11 +76,20 @@ def candidate_group(query: dict[str, Any], batch: Mapping[str, Any], index: int,
         seen.add(product["id"])
         _check_window(entry["metrics"], cutoff, days)
         item = screen_candidate(entry, query)
+        for name, observed, reason in (
+            ("coverage", entry["metrics"]["coverage"].get("rate"), "缺少完整的同窗口达人覆盖证据"),
+            ("growth", entry["metrics"]["sales"].get("growthRate"), "缺少可计算增长的有效观测或正基准"),
+        ):
+            if name in required and observed is None:
+                item["eligible"] = False
+                item["checks"][name] = "UNKNOWN"
+                item["missing"].append(name)
+                item["reasons"].append(reason)
         if item["checks"]["provenance"] == "PASS" and datetime.fromisoformat(
                 product["observedAt"].replace("Z", "+00:00")) > cutoff:
             raise ValueError("candidate observation exceeds as_of")
         screened.append({**item, "facts": fact_reference(product), "metrics": entry["metrics"],
-                         "as_of": as_of, "query": query})
+                         "as_of": as_of, "query": query, "windowDays": days, "requiredMetrics": required})
     return {"products": [entry["product"] for entry, item in zip(group["candidates"], screened) if item["eligible"]],
             "market": {"as_of": as_of, "versions": batch["versions"], "truncated": group["truncated"],
                        "query": query, "candidates": screened}}
@@ -92,24 +109,12 @@ def _sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
             item["productId"])
 
 
-def market_decision(results: list[dict[str, Any]], request: str) -> dict[str, Any]:
+def market_decision(results: list[dict[str, Any]]) -> dict[str, Any]:
     groups = [row["market"] for row in results if "market" in row]
     if not groups:
         return {}
     items = [{**row, "reasons": list(row["reasons"]), "missing": list(row["missing"]), "checks": dict(row["checks"])}
              for group in groups for row in group["candidates"]]
-    for item in items:
-        metrics = item["metrics"]
-        for name, required, present, reason in (
-            ("coverage", "达人覆盖" in request, metrics["coverage"].get("rate") is not None, "缺少完整的同窗口达人覆盖证据"),
-            ("growth", any(term in request for term in ("增长率", "增速", "涨幅")),
-             metrics["sales"].get("growthRate") is not None, "缺少可计算增长的有效观测或正基准"),
-        ):
-            if required and not present:
-                item["eligible"] = False
-                item["checks"][name] = "UNKNOWN"
-                item["missing"].append(name)
-                item["reasons"].append(reason)
     identify_variants(items)
     compare_candidates(items)
     items.sort(key=_sort_key)
@@ -138,19 +143,33 @@ def market_decision(results: list[dict[str, Any]], request: str) -> dict[str, An
             "candidateIds": list(dict.fromkeys(row["productId"] for row in eligible)), "candidates": items}
 
 
-def choose_market_product(decision: Mapping[str, Any], product_id: str, region: str | None) -> dict[str, Any]:
-    matches = [item for item in decision["candidates"] if item["productId"] == product_id and item["eligible"]
-               and (not region or item["region"] == region)]
+def choose_market_product(decision: Mapping[str, Any], product_id: str, region: str | None,
+                          query_id: str | None = None) -> dict[str, Any]:
+    matches = [item for item in decision.get("candidates", []) if item["productId"] == product_id and item["eligible"]
+               and (not region or item["region"] == region) and (not query_id or query_id == item["query"]["query_id"])]
     if not matches:
         raise ValueError("该商品未通过当前选品条件，请先修订条件或选择合格商品。")
-    choice = min(matches, key=lambda item: (item["query"].get("max_price") is None, item["query"].get("max_price") or 0))
+    if len(matches) != 1:
+        raise ValueError("该商品属于多个查询，请从对应市场的候选记录中选择。")
+    choice = matches[0]
     scope = next((scope for scope in decision.get("scopes", []) if scope["query"] == choice["query"]
                   and scope["as_of"] == choice["as_of"]), None)
-    if decision.get("ruleVersion") != RULE_VERSION or not scope or "catalog" not in scope.get("versions", {}):
+    if (decision.get("ruleVersion") != RULE_VERSION or not scope or "catalog" not in scope.get("versions", {})
+            or not complete_choice(choice)):
         raise ValueError("候选缺少当前筛选规则或快照版本，请先刷新选品结果。")
     return {**choice, "versions": scope["versions"], "ruleVersion": RULE_VERSION}
 
 
+def complete_choice(choice: Mapping[str, Any]) -> bool:
+    query = choice.get("query") or {}
+    return bool(choice.get("eligible") is True and choice.get("as_of") and query.get("query_id")
+                and choice.get("region") == query.get("region") and choice.get("productId")
+                and choice.get("facts") and choice.get("checks") and "identity" in choice
+                and choice.get("metrics") and isinstance(choice.get("requiredMetrics"), list)
+                and type(choice.get("windowDays")) is int and 1 <= choice["windowDays"] <= 90)
+
+
 def same_choice(choice: Mapping[str, Any], product: Mapping[str, Any]) -> bool:
-    return (choice.get("ruleVersion") == RULE_VERSION and choice.get("eligible") is True
-            and choice.get("facts") == fact_reference(product))
+    current = fact_reference(product)
+    return (choice.get("ruleVersion") == RULE_VERSION and complete_choice(choice)
+            and all(choice["facts"].get(key) == value for key, value in current.items() if key != "buildId"))

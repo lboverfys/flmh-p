@@ -144,6 +144,6 @@ def failure_kind(code: str) -> str:
         return "LIMIT_REACHED" if code.endswith(("_EXHAUSTED", "_LIMIT")) else "INVALID_DECISION"
     if code == "DEPENDENCY_FAILED":
         return "DEPENDENCY_UNMET"
-    if "_BINDING_" in code:
+    if "_BINDING_" in code or code == "CANDIDATE_CHANGED":
         return "MISSING_BINDING"
     return "TOOL_FAILED"

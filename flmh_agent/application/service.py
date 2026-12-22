@@ -77,15 +77,13 @@ class AgentApplication:
     async def _start_locked(self, run_id: str, request: Mapping[str, Any], *, source: dict[str, Any] | None = None) -> dict[str, Any]:
         payload = AgentInput.model_validate(request)
         normalize_slots(payload.slot_updates)
-        await self.session_directory.reserve(current_identity().user_id, run_id,
-                                             " ".join(payload.user_request.split())[:80])
         state: AgentState = {
             "run_id": run_id,
             "user_request": payload.user_request,
             "slot_updates": payload.slot_updates,
             "revision": 0,
         }
-        fingerprint_data = payload.model_dump(mode="json")
+        fingerprint_data = payload.model_dump(mode="json", exclude={"candidate_source"} if not payload.candidate_source else set())
         if source is not None:
             state.update(source)
             fingerprint_data.update(source)
@@ -104,6 +102,34 @@ class AgentApplication:
                     result = await self._graph(tools).ainvoke(None, config=graph_config, **self._production_checkpoint_options())
                 return _response(run_id, result)
             return _snapshot_response(run_id, previous)
+        if payload.candidate_source:
+            ref = payload.candidate_source
+            supplied = normalize_slots(payload.slot_updates)
+            if (ref.run_id == run_id or source or not supplied["product_id"] or not payload.slot_updates.get("region")
+                    or "product" in payload.slot_updates):
+                raise ValueError("候选起草需要独立运行、原市场和明确的商品编号。")
+            # Read a single immutable checkpoint scoped by the authenticated owner and the displayed revision.
+            record = await self.session_directory.find(current_identity().user_id, ref.run_id)
+            if record is None or record.deleted_at is not None:
+                raise RunNotFoundError("候选来源运行不存在")
+            origin = await graph.aget_state(self._config(ref.run_id, trace=False))
+            saved = origin.values
+            if (origin.next or saved.get("run_id") != ref.run_id or saved.get("revision") != ref.revision
+                    or saved.get("query_failures") or saved.get("read_incomplete") or saved.get("input_conflicts")
+                    or saved.get("business_code") == "CANDIDATE_REFRESH_REQUIRED"
+                    or (saved.get("plan") or {}).get("create_content") or not saved.get("market_decision")):
+                raise RunConflictError("原候选运行已变化或未完成，请刷新后重新选择。")
+            choice = choose_market_product(saved["market_decision"], supplied["product_id"], supplied["region"], ref.query_id)
+            prior = saved.get("market_choices", {}).get(ref.query_id)
+            if prior and prior.get("productId") == choice["productId"]:
+                choice = prior
+                if saved.get("slot_values", {}).get("product_id") == supplied["product_id"]:
+                    choice = {**choice, "appliedLimit": saved["slot_values"].get("product_max_price"),
+                              "appliedCurrency": saved["slot_values"].get("product_currency")}
+            state.update(candidate_source=ref.model_dump(), market_choice=choice,
+                         market_choices={ref.query_id: choice}, market_decision=saved["market_decision"])
+        await self.session_directory.reserve(current_identity().user_id, run_id,
+                                             " ".join(payload.user_request.split())[:80])
         state["initial_request_fingerprint"] = state["request_fingerprint"] = fingerprint
         async with self._tool_session() as tools:
             graph = self._graph(tools)
@@ -354,14 +380,39 @@ class AgentApplication:
             current_media = {**(values.get("media_request") or {}), **previous_options}
             media_updates = {key: value for key, value in media_updates.items() if value != current_media.get(key)}
             choice = values.get("market_choice", {})
+            choices = dict(values.get("market_choices", {}))
+            candidate_source = values.get("candidate_source", {})
             decision = values.get("market_decision", {})
-            if updates.get("product_id") and decision and user_request == values["user_request"]:
+            if values.get("business_code") == "CANDIDATE_REFRESH_REQUIRED" and "product_id" in supplied and not supplied["product_id"]:
+                choices = {}
+                choice = {}
+                candidate_source = {}
+                updates["product_id"] = None
+            if revision.candidate_query_id and (not decision or not supplied.get("product_id")):
+                raise ValueError("候选选择必须提供当前查询的商品编号。")
+            if (updates.get("product_id") or revision.candidate_query_id and
+                    revision.candidate_query_id != choice.get("query", {}).get("query_id")) and decision and not candidate_source:
                 if "region" in supplied and not supplied["region"]:
                     raise ValueError("选定商品时请同时提供市场")
-                choice = choose_market_product(decision, updates["product_id"], normalize_slots(supplied)["region"] if supplied.get("region") else None)
+                updates["product_id"] = supplied["product_id"]
+                choice = choose_market_product(decision, updates["product_id"],
+                                               normalize_slots(supplied)["region"] if supplied.get("region") else None,
+                                               revision.candidate_query_id)
+                choices[choice["query"]["query_id"]] = choice
                 updates["region"] = choice["region"]
-            elif user_request != values["user_request"] or binding_changed:
+                if choice["region"] != current_slots.get("region"):
+                    for field in ("product", "product_max_price", "product_currency"):
+                        inherited.pop(field, None)
+            elif binding_changed:
+                if choice and updates.get("product_id", current_slots.get("product_id")):
+                    raise ValueError("更换候选商品或市场前，请先清空原商品编号并刷新候选。")
+                if choice:
+                    choices.pop(choice["query"]["query_id"], None)
                 choice = {}
+                candidate_source = {}
+            if user_request != values["user_request"]:
+                # A new creative request may retain the selected product but never bypass its evidence.
+                choices = {choice["query"]["query_id"]: choice} if choice else {}
             if "product" in updates and current_slots.get("product_id") and "product_id" not in updates:
                 raise ValueError("更换搜索词时请清空原商品编号，或同时选择新编号")
             overrides = {**inherited, **updates}
@@ -376,7 +427,8 @@ class AgentApplication:
                     and not (media and rerun)):
                 return _snapshot_response(run_id, previous)
             state = {"run_id": run_id, "user_request": user_request, "slot_updates": updates, "budget_currency_override": currency,
-                     "market_choice": choice, "slot_overrides": inherited, "input_conflicts": sorted(conflicts),
+                     "market_choice": choice, "market_choices": choices, "candidate_source": candidate_source,
+                     "slot_overrides": inherited, "input_conflicts": sorted(conflicts),
                      "revision": revision.expected_revision + 1}
             fingerprint_input = {"user_request": user_request, "slot_updates": overrides}
             if currency:
@@ -958,6 +1010,8 @@ def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
         "decisionFacts": values.get("decision_facts", {}),
         "marketDecision": values.get("market_decision", {}),
         "marketChoice": values.get("market_choice", {}).get("productId"),
+        "marketChoices": {name: row["productId"] for name, row in values.get("market_choices", {}).items()},
+        "candidateSource": values.get("candidate_source") or None,
         "dataVersions": values.get("data_versions", {}),
         "quote": quote,
         "businessCode": values.get("business_code") or None,
@@ -1027,6 +1081,10 @@ def _checkpoint_gap(run_id: str, snapshot: Any) -> str | None:
         )
     ):
         return "product_currency"
+    if pending.intersection({"create_quote", "request_confirmation"}) and (
+        state.get("candidate_source") or state.get("market_choice")
+    ) and not state.get("market_choices"):
+        return "product_id"
     if plan.get("budget_max") is None or plan.get("budget_max") != slots.get("budget_max"):
         return "budget_max"
     if (not brief.get("body") or not brief.get("target_language") or not brief.get("draft_digest")

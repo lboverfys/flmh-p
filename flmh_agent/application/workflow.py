@@ -28,7 +28,7 @@ from flmh_agent.domain.planning import (
 from flmh_agent.domain.regions import request_regions
 from flmh_agent.domain.product_trend import compare_product_snapshots
 from flmh_agent.domain.selection import binding_issue, search_term
-from flmh_agent.domain.market import candidate_group, market_decision, same_choice
+from flmh_agent.domain.market import candidate_group, complete_choice, market_decision, required_metrics, same_choice
 from flmh_agent.domain.slots import (
     INVALIDATION_ORDER, SLOT_NAMES, SLOT_DEPENDENCIES,
     default_language_for_region, invalidated_conclusions, normalize_slots, slot_changes,
@@ -107,6 +107,8 @@ def build_workflow(
                                 previous_region=state.get("slot_values", {}).get("region"))
         bound_queries = [query.model_dump() for query in plan.queries]
         _validate_plan_content(plan)
+        if plan.queries:
+            requested_window(state["user_request"])
         route = execution_route(plan, state["user_request"])
         effective = dict(overrides)
         # Candidate defaults are scoped to this selection and must not become permanent overrides.
@@ -114,6 +116,9 @@ def build_workflow(
         if (choice and choice.get("productId") == effective.get("product_id")
                 and choice.get("region") == effective.get("region")):
             effective.setdefault("product", choice["query"].get("keyword"))
+            if not any(query.max_price is not None for query in plan.queries if query.region == choice["region"]):
+                effective.setdefault("product_max_price", choice.get("appliedLimit", choice["query"].get("max_price")))
+                effective.setdefault("product_currency", choice.get("appliedCurrency", choice["query"].get("currency")))
         if direct_id or only_ids:
             # A direct ID lookup has no catalog filter from which to recover an explicit unit-price cap.
             amounts = money_fields(state["user_request"], plan.create_content)
@@ -204,7 +209,7 @@ def build_workflow(
             "required_slots": [],
             "business_code": "",
             "decision_facts": {},
-            "market_decision": state.get("market_decision", {}) if state.get("market_choice") else {},
+            "market_decision": state.get("market_decision", {}) if state.get("market_choices") else {},
             "query_failures": {},
             "query_repairs": {},
             "query_outcomes": {} if "product_results" in invalidated else {
@@ -232,9 +237,19 @@ def build_workflow(
             result["execution_batches"] = []
             result["product_results_snapshot"] = ""
             result["data_versions"] = {}
-        if conflicts:
+        if state.get("candidate_source") and (
+            not plan.create_content or plan.content_type != "product_script" or not choice
+            or len({q.region for q in plan.queries if q.region}) != 1
+        ):
+            result.update(required_slots=["user_request"], error="请为已选市场和商品填写脚本需求。")
+        elif conflicts:
             result.update(required_slots=sorted(conflicts),
                           error="本次填写的字段与需求文字冲突，请明确" + "、".join(sorted(conflicts)) + "。尚未报价。")
+        elif any(q.tool_kind == "product_search" and not (q.keyword or q.category or q.category_from_query)
+                 and not (slots["product_id"] and q.region == slots["region"]) for q in plan.queries) and (
+            plan.create_content or len(plan.queries) > 1
+        ):
+            result.update(required_slots=["product"], error="请为每个市场补充商品关键词、类目或明确的商品编号。")
         elif any(q.max_price is not None and not q.currency for q in plan.queries) or (
             slots["product_max_price"] is not None and not slots["product_currency"] and (direct_id or only_ids)
         ):
@@ -426,10 +441,18 @@ def build_workflow(
             # An ID-only historical read does not implicitly bind the default market.
             product_id = None
         adaptive = state.get("execution_route", {}).get("mode") == "REACT"
+        choices = state.get("market_choices", {})
+        active = state.get("market_choice") or {}
+        if (state.get("candidate_source") and not active or active and (
+            not complete_choice(active) or choices.get(active["query"]["query_id"]) != active
+            or active["productId"] != product_id or active["region"] != slots["region"]
+        )):
+            return {"required_slots": ["product_id"], "business_code": "CANDIDATE_REFRESH_REQUIRED",
+                    "error": "缺少可核对的原选品记录，请刷新并重新选择。"}
         if adaptive and len(queries) < 2:
             return {"required_slots": ["user_request"], "error": "请明确条件所需的只读查询和命中后的动作。"}
         compare = needs_candidates(queries, state["user_request"], state["plan"]["create_content"])
-        single_read = (len(queries) == 1 and not product_id and not state["plan"]["create_content"]
+        single_read = (len(queries) == 1 and not product_id and not choices and not state["plan"]["create_content"]
                        and not state["plan"].get("knowledge_query")
                        and (not compare or queries[0].get("tool_kind") == "product_ranking" or queries[0].get("product_id")))
         versions = {} if single_read else dict(await budget.run(tools.product_versions, kind="metadata"))
@@ -438,14 +461,16 @@ def build_workflow(
         if any(q.get("tool_kind") in {"product_trend", "product_search"} for q in queries):
             versions["utcDate"] = datetime.now(timezone.utc).date().isoformat()
         days = requested_window(state["user_request"]) or next((q["trend_days"] for q in queries if q.get("trend_days")), 30)
+        required = required_metrics(state["user_request"])
         snapshot = _fingerprint({"queries": queries, "days": days, "condition": state["user_request"] if adaptive else None,
-                                 "product_id": product_id, "versions": versions, "compare": compare,
+                                 "product_id": product_id, "versions": versions, "compare": compare, "required": required,
+                                 "choices": {key: row.get("productId") for key, row in choices.items()},
                                  "region": slots.get("region"), "currency": slots.get("product_currency"),
                                  "limit": slots.get("product_max_price")})
         if (not single_read and not adaptive and state.get("product_results") and state.get("product_results_snapshot") == snapshot
                 and not state.get("query_failures")):
             return {
-                "data_versions": versions, "market_decision": market_decision(state["product_results"], state["user_request"])
+                "data_versions": versions, "market_decision": market_decision(state["product_results"])
                 if not product_id else state.get("market_decision", {}),
                 "query_outcomes": {name: status for name, status in state.get("query_outcomes", {}).items()
                                    if status in {"EMPTY", "SUCCEEDED"}},
@@ -454,7 +479,7 @@ def build_workflow(
             }
         bound = None
         binding_cache = {}
-        if product_id:
+        if product_id and not (adaptive and active):
             if not state.get("slot_overrides", {}).get("region"):
                 return {"required_slots": ["region"], "error": "请补充点选商品的目标市场后再查询。"}
             key = _fingerprint({"product": product_id, "region": slots["region"], "catalog": versions["catalog"],
@@ -474,30 +499,21 @@ def build_workflow(
             categories = {q["category"] for q in queries if q.get("region") == slots["region"] and q.get("category")}
             if not issue and categories and categories != {bound.get("category")}:
                 issue = "商品与指定类目不符", ["product_id"]
-            choice = state.get("market_choice")
-            if not issue and choice:
-                if (not same_choice(choice, bound)
-                        or choice["metrics"]["endExclusive"] != versions.get("utcDate")):
-                    issue = "选品事实或统计窗口已变化，请清空编号并刷新候选", ["product_id"]
-                elif choice["versions"]["catalog"] != versions["catalog"]:
-                    # Identity reviews and creator evidence can change without a new product metric.
-                    query = choice["query"]
-                    try:
-                        refreshed = await budget.run(lambda: _candidate_batch(
-                            tools, [query], {"versions": versions, "days": days}))
-                        latest = market_decision([candidate_group(query, refreshed, 0, days)], state["user_request"])
-                    except (ValueError, KeyError, TypeError, IndexError, ArithmeticError) as exc:
-                        raise ReadFailure("CANDIDATE_SNAPSHOT_CHANGED") from exc
-                    eligible = next((row for row in latest["candidates"] if row["productId"] == product_id
-                                     and row["region"] == slots["region"] and row["eligible"]), None)
-                    if (not eligible or eligible["identity"] != choice["identity"]
-                            or eligible["facts"] != choice["facts"] or eligible["metrics"] != choice["metrics"]):
-                        issue = "所选商品的可比依据或指标已变化，请清空编号并刷新候选", ["product_id"]
+            if not issue and active and not same_choice(active, bound):
+                issue = "商品事实与原选品依据不同，请刷新候选", ["product_id"]
             if issue:
                 return {"selected_product": {}, "product_results": [], "product_results_snapshot": "", "binding_cache": {},
                         "query_outcomes": {"product_detail": "MISSING_BINDING"}, "required_slots": issue[1],
                         "error": f"{issue[0]}，请核对条件或重新选择商品。尚未报价。"}
             binding_cache = {"key": key, "product": bound}
+        catalog_ids = {q.get("query_id") or f"query-{i}" for i, q in enumerate(queries, 1)
+                       if q["tool_kind"] == "product_search"}
+        reuse_origin = bool(state.get("candidate_source") or active and active["query"]["query_id"] not in catalog_ids)
+        if reuse_origin and len(catalog_ids) == 1:
+            choices = {next(iter(catalog_ids)): active}
+            days = active["windowDays"]
+        elif reuse_origin or choices.keys() - catalog_ids:
+            return {"required_slots": ["product_id"], "error": "原市场的查询已改变，请重新选择商品。"}
         batches: list[list[str]] = []
         decisions: list[dict[str, str]] = []
         decision_cache = {}
@@ -519,9 +535,9 @@ def build_workflow(
 
         raw_results, cache, reused, failures = await _layered_search(
             queries, tools, {} if single_read else state.get("query_cache", {}), budget=budget, repairs=repairs, statuses=statuses,
-            batches_out=batches, bound=bound, decide=decide if adaptive else None, selection={
+            batches_out=batches, bound=bound if not active else None, decide=decide if adaptive else None, selection={
                 "versions": versions, "binding": binding_cache.get("key"), "compare": compare,
-                "days": days})
+                "choices": choices, "required": required, "days": days})
         catalog_results: list[dict[str, Any]] = []
         trends: dict[str, Any] = {}
         creators: dict[str, Any] = {}
@@ -535,14 +551,17 @@ def build_workflow(
                 creators[str(cleaned.get("productId") or "default")] = cleaned
             else:
                 catalog_results.append(item)
-        if bound and not any(bound in _extract_products(row) for row in catalog_results):
+        if active and not failures and not any(row.get("chosen") and product.get("id") == product_id
+                                               for row in catalog_results for product in _extract_products(row)):
+            return {"required_slots": ["product_id"], "error": "所选商品所在的分支未执行，请重新核对条件。"}
+        if bound and not active and not any(bound in _extract_products(row) for row in catalog_results):
             catalog_results.insert(0, {"products": [dict(bound)]})
         dependencies = {
             **_dependencies(state, "product_results"),
             "product_trends": dict(_dependencies(state, "product_trends")["product_trends"]),
             "product_creators": dict(_dependencies(state, "product_creators")["product_creators"]),
         }
-        decision = market_decision(catalog_results, state["user_request"]) if not product_id else state.get("market_decision", {})
+        decision = state.get("market_decision", {}) if reuse_origin else market_decision(catalog_results)
         result = {
             "plan": {**state["plan"], "queries": queries},
             "product_results": catalog_results, "market_decision": decision, "product_results_snapshot": "",
@@ -553,6 +572,9 @@ def build_workflow(
             **({"selected_product": {}, "decision_facts": {}} if catalog_results != state.get("product_results") else {}),
         }
         if failures:
+            if "CANDIDATE_CHANGED" in failures.values():
+                return {**result, "market_decision": {}, "required_slots": ["product_id"], "business_code": "CANDIDATE_REFRESH_REQUIRED",
+                        "error": "候选身份、规格、资格、指标或统计窗口已变化，请清空编号刷新候选。尚未报价。"}
             if all(failure_kind(code) in {"MISSING_BINDING", "DEPENDENCY_UNMET"} for code in failures.values()):
                 missing = "product" if decision.get("action") == "ABSTAIN" else "product_id"
                 return {**result, "required_slots": [missing],
@@ -576,7 +598,7 @@ def build_workflow(
         ):
             return {"selected_product": {}, "decision_facts": {}}
         if not product_id:
-            decision = state.get("market_decision") or market_decision(state["product_results"], state["user_request"])
+            decision = state.get("market_decision") or market_decision(state["product_results"])
             result = {"market_decision": decision, "selected_product": {}, "decision_facts": {}}
             if decision.get("action") == "CLARIFY" or state["plan"]["create_content"]:
                 missing = decision.get("missing") or ["product_id"]
@@ -1164,6 +1186,8 @@ def _catalog_arguments(query: dict[str, Any], completed: Mapping[str, dict[str, 
                  if query.get(key) is not None}
     source_query = query.get("category_from_query")
     if source_query is not None:
+        if not _binding_complete(completed[source_query]):
+            raise ValueError("CATEGORY_BINDING_AMBIGUOUS")
         products = _extract_products(completed[source_query])
         if not products:
             raise ValueError("CATEGORY_BINDING_SOURCE_EMPTY")
@@ -1196,6 +1220,31 @@ async def _candidate_batch(tools: ProductContentPort, queries: list[dict[str, An
     return batch
 
 
+def _binding_complete(source: Mapping[str, Any]) -> bool:
+    if source.get("chosen"):
+        return True
+    group = source.get("market") or {}
+    return not group.get("truncated") and not any(
+        row["missing"] and "FAIL" not in row["checks"].values() for row in group.get("candidates", [])
+    )
+
+
+def _chosen_group(group: dict[str, Any], choice: Mapping[str, Any],
+                  current: Mapping[str, Any]) -> dict[str, Any]:
+    product = next((p for p in group["products"] if p["id"] == choice["productId"]), None)
+    if not product or not same_choice(choice, product):
+        raise ValueError("CANDIDATE_CHANGED")
+    item = next(item for item in group["market"]["candidates"] if item["productId"] == product["id"])
+    if (any(item[key] != choice[key] for key in ("checks", "identity", "metrics"))
+            or current.get("keyword") and current["keyword"] != choice["query"].get("keyword")
+            or current.get("category") and current["category"] != product.get("category")
+            or binding_issue(product, {"product_id": choice["productId"], "region": current["region"],
+                                       "product_max_price": current.get("max_price"),
+                                       "product_currency": current.get("currency")})):
+        raise ValueError("CANDIDATE_CHANGED")
+    return {**group, "products": [product], "chosen": True}
+
+
 async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPort,
                           previous: Mapping[str, dict[str, Any]],
                           *, batches_out: list[list[str]] | None = None, bound: Mapping[str, Any] | None = None,
@@ -1210,6 +1259,7 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
     repairs = {} if repairs is None else repairs
     statuses = {} if statuses is None else statuses
     versions = (selection or {}).get("versions", {})
+    choices = (selection or {}).get("choices", {})
     pending = {query.get("query_id") or f"query-{index+1}": query for index, query in enumerate(queries)}
     order = list(pending)
     completed: dict[str, dict[str, Any]] = {}
@@ -1224,7 +1274,8 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
         if arguments.get("bound"):
             arguments["binding"] = (selection or {}).get("binding")
         return _fingerprint({"query": query, "parameters": arguments, "versions": revision,
-                             "upstream": {dep: (completed_keys[dep], completed[dep]) for dep in query.get("depends_on", [])}})
+                             "upstream": {dep: (completed_keys[dep], completed[dep]["products"] if completed[dep].get("chosen")
+                                                else completed[dep]) for dep in query.get("depends_on", [])}})
 
     while pending:
         ready = [name for name, query in pending.items() if set(query.get("depends_on", [])) <= completed.keys()]
@@ -1256,22 +1307,30 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
         positions = {}
         for name in ready:
             query = pending[name]
-            if query.get("tool_kind") in {"product_trend", "product_creators"} or bound and bound["region"] == query.get("region"):
+            if (query.get("tool_kind") in {"product_trend", "product_creators"}
+                    or bound and bound["region"] == query.get("region")):
                 continue
             try:
                 arguments = _catalog_arguments(query, completed)
             except ValueError as exc:
                 invalid[name] = exc
                 continue
-            market = (selection and selection["compare"] and arguments["tool_kind"] == "product_search"
-                      and (arguments.get("keyword") or arguments.get("category")))
+            selected = choices.get(name)
+            if selected and (not complete_choice(selected) or selected["region"] != arguments["region"]
+                             or selected["windowDays"] != selection["days"]
+                             or selected["metrics"].get("endExclusive") != versions.get("utcDate")):
+                invalid[name] = ValueError("CANDIDATE_CHANGED")
+                continue
+            market = (selection and arguments["tool_kind"] == "product_search"
+                      and (selected or selection["compare"] and (arguments.get("keyword") or arguments.get("category"))))
             if market:
                 arguments.update(query_id=name, currency=query.get("currency"))
-            key = cache_key(query, arguments=arguments, days=selection["days"] if market else None)
+            key = cache_key(query, arguments=arguments, days=selection["days"] if market else None,
+                            required=selection["required"] if market else None, choice=selected)
             catalog[name] = arguments, key
             if market and key not in previous:
                 positions[name] = len(requests)
-                requests.append(arguments)
+                requests.append(selected["query"] if selected else arguments)
         batch = (asyncio.create_task(budget.run(lambda: _candidate_batch(tools, requests, selection)))
                  if requests and selection else None)
 
@@ -1289,7 +1348,7 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
                     prods = _extract_products(src)
                     if not prods:
                         raise ValueError("PRODUCT_BINDING_SOURCE_EMPTY")
-                    if len(prods) != 1:
+                    if len(prods) != 1 or not _binding_complete(src):
                         raise ValueError("PRODUCT_BINDING_AMBIGUOUS")
                     product = prods[0]
                     expected = product
@@ -1344,7 +1403,12 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
                 return name, dict(previous[key]), key, True
             if batch is not None and name in positions:
                 # A malformed market group does not invalidate other groups from the same verified batch.
-                group = candidate_group(arguments, await batch, positions[name], selection["days"])
+                selected = choices.get(name)
+                original = selected["query"] if selected else arguments
+                required = selected["requiredMetrics"] if selected else selection["required"]
+                group = candidate_group(original, await batch, positions[name], selection["days"], required)
+                if selected:
+                    group = _chosen_group(group, selected, arguments)
                 return name, group, key, False
             result = dict(await budget.run(lambda: tools.search_products(arguments)))
             entries = result.get("products", result.get("data"))
@@ -1378,7 +1442,7 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
                 failures[name] = str(outcome) if str(outcome) in {
                     "CATEGORY_BINDING_SOURCE_EMPTY", "CATEGORY_BINDING_CATEGORY_MISSING", "CATEGORY_BINDING_CATEGORY_INVALID",
                     "PRODUCT_BINDING_SOURCE_EMPTY", "PRODUCT_BINDING_ID_MISSING",
-                    "PRODUCT_BINDING_AMBIGUOUS", "CATEGORY_BINDING_AMBIGUOUS", "CANDIDATE_SNAPSHOT_CHANGED",
+                    "PRODUCT_BINDING_AMBIGUOUS", "CATEGORY_BINDING_AMBIGUOUS", "CANDIDATE_SNAPSHOT_CHANGED", "CANDIDATE_CHANGED",
                     "PRODUCT_BINDING_MARKET_MISMATCH", "PRODUCT_BINDING_ID_MISMATCH", "PRODUCT_BINDING_VERSION_MISMATCH",
                 } else "TOOL_RESPONSE_INVALID:" + type(outcome).__name__
                 del pending[name]
