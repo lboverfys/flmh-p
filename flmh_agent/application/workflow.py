@@ -103,7 +103,8 @@ def build_workflow(
                 overrides["product_id"] = supplied_id
             normalized = normalize_slots(overrides)
         explicit = {key: normalized[key] for key in overrides}
-        plan = _bind_plan_slots(plan, explicit, currency=state.get("budget_currency_override"),
+        clear_caps = all(key in updates and updates[key] is None for key in ("product_max_price", "product_currency"))
+        plan = _bind_plan_slots(plan, explicit, currency=state.get("budget_currency_override"), clear_caps=clear_caps,
                                 previous_region=state.get("slot_values", {}).get("region"))
         bound_queries = [query.model_dump() for query in plan.queries]
         _validate_plan_content(plan)
@@ -116,7 +117,9 @@ def build_workflow(
         if (choice and choice.get("productId") == effective.get("product_id")
                 and choice.get("region") == effective.get("region")):
             effective.setdefault("product", choice["query"].get("keyword"))
-            if not any(query.max_price is not None for query in plan.queries if query.region == choice["region"]):
+            if state.get("candidate_source") and not any(
+                query.max_price is not None for query in plan.queries if query.region == choice["region"]
+            ):
                 effective.setdefault("product_max_price", choice.get("appliedLimit", choice["query"].get("max_price")))
                 effective.setdefault("product_currency", choice.get("appliedCurrency", choice["query"].get("currency")))
         if direct_id or only_ids:
@@ -148,19 +151,22 @@ def build_workflow(
         effective.setdefault("budget_currency", plan.budget_currency)
         effective.setdefault("target_language", plan.target_language)
         price, local_prices = _query_price_limits(bound_queries)
+        filters = _active_searches(bound_queries, effective.get("region") if effective.get("product_id") else None, choice)
+        units = {q.get("currency") for q in filters}
         if effective.get("product_id") and local_prices:
-            branch = [q["max_price"] for q in bound_queries if q["region"] == effective.get("region")
-                      and q.get("max_price") is not None]
-            price = min(branch) if branch else None
+            branch = [q["max_price"] for q in filters if q.get("max_price") is not None]
+            if branch and len(units) > 1:
+                conflicts.add("product_currency")
+            price = min(branch) if branch and len(units) == 1 else None
         effective.setdefault("product_max_price", price)
-        units = {q.currency for q in plan.queries if q.tool_kind == "product_search"
-                 and (not effective.get("product_id") or q.region == effective.get("region"))}
         effective.setdefault("product_currency", next(iter(units)) if len(units) == 1 else None)
         for field in conflicts:
             effective[field] = None
         slots, changed = slot_changes(state.get("slot_values"), normalize_slots(effective))
-        if local_prices != previous_local_prices:
-            changed.add("product_max_price")
+        for index, key in enumerate(("product_max_price", "product_currency")):
+            if ({q: values[index] for q, values in local_prices.items()}
+                    != {q: values[index] for q, values in previous_local_prices.items()}):
+                changed.add(key)
         versions = {name: state.get("slot_versions", {}).get(name, 0) + int(name in changed) for name in SLOT_NAMES}
         invalidated = set(invalidated_conclusions(changed))
         if previous_plan and [ProductQuery.model_validate(q).model_dump() for q in previous_queries] != bound_queries:
@@ -243,8 +249,10 @@ def build_workflow(
         ):
             result.update(required_slots=["user_request"], error="请为已选市场和商品填写脚本需求。")
         elif conflicts:
+            fields = {"product_currency": "商品限价币种", "product_max_price": "商品限价", "region": "商品市场",
+                      "product_id": "商品编号", "budget_max": "创作预算", "budget_currency": "创作预算币种"}
             result.update(required_slots=sorted(conflicts),
-                          error="本次填写的字段与需求文字冲突，请明确" + "、".join(sorted(conflicts)) + "。尚未报价。")
+                          error="条件冲突或缺少可靠依据，请明确" + "、".join(fields.get(k, k) for k in sorted(conflicts)) + "。尚未报价。")
         elif any(q.tool_kind == "product_search" and not (q.keyword or q.category or q.category_from_query)
                  and not (slots["product_id"] and q.region == slots["region"]) for q in plan.queries) and (
             plan.create_content or len(plan.queries) > 1
@@ -491,12 +499,15 @@ def build_workflow(
             else:
                 detail = await budget.run(lambda: tools.get_product_detail(product_id), kind="metadata")
                 bound = detail.get("product")
-            limits = [q["max_price"] for q in queries if q.get("region") == slots["region"] and q.get("max_price") is not None]
+            filters = _active_searches(queries, slots["region"], active)
+            limits = [q["max_price"] for q in filters if q.get("max_price") is not None]
+            if limits and any(q.get("currency") != slots.get("product_currency") for q in filters if q.get("max_price") is not None):
+                return {"required_slots": ["product_currency"], "error": "所选市场限价币种不唯一，请核对对应查询。"}
             limit = min(limits) if limits else slots["product_max_price"]
             if limit is not None and not slots.get("product_currency"):
                 return {"required_slots": ["product_currency"], "error": "请明确商品单价上限的币种，尚未报价。"}
             issue = binding_issue(bound, {**slots, "product_max_price": limit})
-            categories = {q["category"] for q in queries if q.get("region") == slots["region"] and q.get("category")}
+            categories = {q["category"] for q in filters if q.get("category")}
             if not issue and categories and categories != {bound.get("category")}:
                 issue = "商品与指定类目不符", ["product_id"]
             if not issue and active and not same_choice(active, bound):
@@ -1484,7 +1495,7 @@ def _creator_count_request(text: str) -> bool:
 
 
 def _bind_plan_slots(plan: AgentPlan, explicit: dict[str, Any], *, currency: str | None,
-                     previous_region: str | None = None) -> AgentPlan:
+                     previous_region: str | None = None, clear_caps: bool = False) -> AgentPlan:
     markets = list(dict.fromkeys(q.region for q in plan.queries if q.region))
     market = explicit.get("region")
     if not market and any(q.query_id == "alternative" and q.depends_on == ["primary"] for q in plan.queries):
@@ -1504,6 +1515,10 @@ def _bind_plan_slots(plan: AgentPlan, explicit: dict[str, Any], *, currency: str
                 query.query_id == "alternative" and query.depends_on == ["primary"] and market == plan.queries[0].region
             ):
                 overrides.update(fields)
+                if "max_price" in fields and fields["max_price"] is None and "currency" not in fields and query.max_price is not None:
+                    overrides["currency"] = None
+            if clear_caps and query.max_price is not None:
+                overrides.update(max_price=None, currency=None)
         elif query.product_id and explicit.get("product_id") and (not market or not region or market == region):
             overrides["product_id"] = explicit["product_id"]
         queries.append({**query.model_dump(), **overrides})
@@ -1518,14 +1533,21 @@ def _bind_plan_slots(plan: AgentPlan, explicit: dict[str, Any], *, currency: str
     })
 
 
-def _query_price_limits(queries: list[dict[str, Any]]) -> tuple[float | None, dict[str, float | None]]:
-    prices = {q.get("query_id") or f"query-{i}": q.get("max_price")
+def _active_searches(queries: list[dict[str, Any]], region: str | None, choice: Mapping[str, Any]) -> list[dict[str, Any]]:
+    selected = choice.get("query", {}).get("query_id")
+    filters = [(q.get("query_id") or f"query-{i}", q) for i, q in enumerate(queries, 1)
+               if q.get("tool_kind") == "product_search" and (not region or q.get("region") == region)]
+    return [q for key, q in filters if key == selected] or [q for _, q in filters]
+
+
+def _query_price_limits(queries: list[dict[str, Any]]) -> tuple[float | None, dict[str, tuple[float | None, str | None]]]:
+    prices = {q.get("query_id") or f"query-{i}": (q.get("max_price"), q.get("currency"))
               for i, q in enumerate(queries, 1)
-              if q.get("ranking_limit") is None and q.get("tool_kind") not in {"product_trend", "product_creators"}}
+              if q.get("ranking_limit") is None and q.get("tool_kind") in (None, "product_search")}
     distinct = set(prices.values())
     if len(distinct) > 1:
         return None, prices
-    return next(iter(distinct), None), {}
+    return next(iter(distinct), (None, None))[0], {}
 
 
 def upgrade_slot_checkpoint(state: AgentState) -> AgentState:

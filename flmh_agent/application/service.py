@@ -365,6 +365,14 @@ class AgentApplication:
                 conflicts.update(set(values.get("input_conflicts", [])) - supplied.keys())
             current_slots = values.get("slot_values", {})
             updates = slot_patch(current_slots, supplied)
+            if "input_conflicts" not in values:
+                # Older selections filled this slot from the product price without a user-specified cap unit.
+                inherited.pop("product_currency", None)
+                if "product_currency" in supplied:
+                    updates["product_currency"] = normalize_slots(supplied)["product_currency"]
+                elif (supplied.get("product_max_price", current_slots.get("product_max_price")) is not None
+                      or "product_max_price" not in supplied and any(q.get("max_price") is not None for q in plan.get("queries", []))):
+                    conflicts.add("product_currency")
             for field in supplied:
                 if field in values.get("input_conflicts", []) or field in conflicts or (
                     user_request != values["user_request"] and field not in inherited
@@ -375,12 +383,21 @@ class AgentApplication:
             ):
                 # An inferred default does not qualify as a confirmed market for an explicit ID.
                 updates["region"] = normalize_slots(supplied)["region"]
-            if ("product_max_price" in supplied and supplied["product_max_price"] is None
-                    and not current_slots.get("product_id") and any(
-                        query.get("max_price") is not None for query in plan.get("queries", [])
-                    )):
-                # A mixed per-market cap is displayed as null. An explicit clear must remove those caps.
-                updates["product_max_price"] = None
+            if "product_max_price" in supplied:
+                capped = [q for q in plan.get("queries", []) if q.get("max_price") is not None]
+                if supplied["product_max_price"] is None and (capped or current_slots.get("product_max_price") is not None):
+                    # A null amount paired with a null unit clears all market caps, even on a selected branch.
+                    updates["product_max_price"] = None
+                    if supplied.get("product_currency") is None and (
+                        "product_currency" in supplied or not inherited.get("region")
+                    ):
+                        updates["product_currency"] = None
+                    elif "product_currency" not in supplied:
+                        inherited.pop("product_currency", None)
+                elif (updates.get("product_max_price") is not None and "product_currency" not in supplied
+                      and not (updates.get("region") or inherited.get("region"))
+                      and len({q.get("currency") for q in capped}) > 1):
+                    conflicts.add("product_currency")
             binding_changed = bool({"product_id", "region", "product"}.intersection(updates))
             if values.get("source_task_id") and (binding_changed or user_request != values["user_request"]):
                 raise RunConflictError("转交运行必须沿用原成稿与商品，换品或更改市场需要重新选品并生成成稿")
