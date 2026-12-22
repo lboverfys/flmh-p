@@ -305,11 +305,12 @@ class RevisionInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_revision: int = Field(strict=True, ge=0)
     user_request: str | None = Field(default=None, min_length=1, max_length=4000)
+    creative_requirements: str | None = Field(default=None, min_length=1, max_length=4000)
     slot_updates: SlotUpdates = Field(default_factory=dict)
     candidate_query_id: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
     media_updates: MediaOptions = Field(default_factory=MediaOptions)
 
-    @field_validator("user_request")
+    @field_validator("user_request", "creative_requirements")
     @classmethod
     def trim_request(cls, value: str | None) -> str | None:
         if value is not None and not value.strip():
@@ -323,6 +324,10 @@ class AgentState(TypedDict, total=False):
     source_task_id: str
     source_content_sha256: str
     user_request: str
+    original_user_request: str
+    creative_request: str
+    effective_requirements: str
+    creative_confirmation: bool
     slot_values: dict[str, Any]
     slot_updates: dict[str, Any]
     slot_version: int

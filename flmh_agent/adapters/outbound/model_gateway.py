@@ -11,8 +11,9 @@ from flmh_agent.domain.models import AgentPlan, PlanResponse, ReadDecision
 from flmh_agent.domain.identity import current_identity
 from flmh_agent.domain.planning import (
     explicit_product_id, find_budget_currency, find_daily_product_id, find_detail_product_id,
-    find_history_product_id, original_query_terms, PlanningClarification, request_amounts,
+    find_history_product_id, find_target_language, original_query_terms, PlanningClarification, request_amounts,
 )
+from flmh_agent.domain.slots import normalize_slots
 
 
 class ModelGatewayClient:
@@ -187,7 +188,10 @@ class ModelGatewayPlanner:
         budget = slots.get("budget_max", amounts.get("budget_max"))
         queries = original_query_terms(user_request, slots, plan.queries, plan.create_content,
                                        getattr(settings, "agent_default_region", "US"))
-        plan = plan.model_copy(update={"budget_currency": currency, "budget_max": budget, "queries": queries})
+        language = (normalize_slots(dict(slots))["target_language"] if "target_language" in slots else
+                    find_target_language(user_request) if plan.create_content else None)
+        plan = plan.model_copy(update={"budget_currency": currency, "budget_max": budget, "queries": queries,
+                                       "target_language": language})
         if plan.create_content != (plan.content_type in {"product_script", "product_media"}):
             raise ValueError("model plan has inconsistent content_type")
         if plan.product_history_id is not None and plan.product_history_id != find_history_product_id(user_request, slots):

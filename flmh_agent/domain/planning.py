@@ -9,7 +9,7 @@ from .models import AgentPlan, ProductQuery, validated_amount
 from .media_production import explicit_media_options, without_media_fields
 from .slots import normalize_slots
 from .regions import (
-    LABELED_ID as _LABELED_ID, QUOTED, REGION_ALIASES, REGION_NAME as _REGION_NAME,
+    LABELED_ID as _LABELED_ID, QUOTED, REGION_ALIASES,
     canonical_region, region_matches, request_regions, unquoted,
 )
 
@@ -30,15 +30,32 @@ HISTORY_TERMS = ("历史", "趋势", "快照", "history", "trend", *CREATOR_COUN
 DETAIL_TERMS = ("详情", "detail")
 DAILY_TERMS = ("日统计", "日报", "每日统计", "日评分", "daily")
 _LANGUAGE_ALIASES = (
-    ("美式英语", "en-US"), ("英文", "en-US"), ("英语", "en-US"),
+    ("英式英语", "en-GB"), ("美式英语", "en-US"), ("英文", "en-US"), ("英语", "en-US"),
     ("印尼语", "id-ID"), ("印度尼西亚语", "id-ID"), ("印尼文", "id-ID"),
     ("泰语", "th-TH"), ("泰文", "th-TH"),
     ("越南语", "vi-VN"), ("越语", "vi-VN"),
     ("马来语", "ms-MY"), ("马来西亚语", "ms-MY"),
     ("日语", "ja-JP"), ("日文", "ja-JP"),
     ("中文", "zh-CN"), ("汉语", "zh-CN"), ("普通话", "zh-CN"),
+    ("西班牙语", "es-ES"), ("西语", "es-ES"), ("法语", "fr-FR"), ("韩语", "ko-KR"),
+    ("德语", "de-DE"), ("葡萄牙语", "pt-PT"), ("意大利语", "it-IT"), ("俄语", "ru-RU"),
+    ("菲律宾语", "tl-PH"), ("阿拉伯语", "ar-SA"), ("韩文", "ko-KR"), ("法文", "fr-FR"),
+    ("English", "en-US"), ("Chinese", "zh-CN"), ("Thai", "th-TH"), ("Indonesian", "id-ID"),
+    ("Japanese", "ja-JP"), ("Vietnamese", "vi-VN"), ("Spanish", "es-ES"),
+    ("Malay", "ms-MY"), ("German", "de-DE"), ("French", "fr-FR"), ("Korean", "ko-KR"),
 )
-_BCP47_TAG = re.compile(r"(?<![A-Za-z])(en-US|en-GB|id-ID|th-TH|vi-VN|ms-MY|ja-JP|zh-CN|en|id|th|vi|ms|ja|zh)(?![A-Za-z])")
+_LANGUAGE_CODES = {name.casefold(): code for name, code in _LANGUAGE_ALIASES}
+_KNOWN_TAGS = {tag.lower() for tag in _LANGUAGE_CODES.values()}
+_LANGUAGE_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:" + "|".join(name for name, _ in _LANGUAGE_ALIASES if name.isascii())
+    + r"|[a-z]{2}-[a-z]{2}|(?-i:en|id|th|vi|ms|ja|zh|es|fr|ko|de|pt|it|ru|tl|ar))(?![A-Za-z0-9_-])|"
+    + "|".join(name for name, _ in _LANGUAGE_ALIASES if not name.isascii()), re.I,
+)
+_LANGUAGE_PREFIX = re.compile(
+    r"(?:目标语种|语种|语言|要求|全程|全篇|全文|全片|通篇|全部|统一|只用|仅用|使用|采用|改用|用|以|翻译|"
+    r"口播|字幕|配音|旁白|输出|写成|换成|改为|改成|撰写|只说|仅限|纯|language|\bin)\s*(?:改为|改成|换成|为|是|用|成|[:：=])?\s*$", re.I)
+_LANGUAGE_SUFFIX = re.compile(r"\s*(?:的)?(?:版|口播|脚本|文案|视频|内容|输出|字幕|配音|旁白|解说|撰写|创作|only\b)", re.I)
+_KEEP_LANGUAGE = re.compile(r"(?:保留|沿用|维持|引用|照录|原样|不要翻译|无需翻译|不翻译|keep|retain|quote)[^，,。；;\n并但]{0,16}$", re.I)
 
 _CURRENCY = r"(?:人民币|美元|美金|泰铢|英镑|欧元|日元|印尼盾|越南盾|[A-Z]{3}(?![A-Z])|¥|￥|元)"
 _AMOUNT = rf"\s*({_CURRENCY})?\s*(\d+(?:\.\d+)?)\s*({_CURRENCY})?"
@@ -346,31 +363,45 @@ def money_revision_slots(text: str, create_content: bool) -> dict[str, float]:
     return {}
 
 
+def _language_spans(text: str, product: str | None = None) -> list[re.Match]:
+    masked = _LABELED_ID.sub(lambda m: " " * len(m[0]), unquoted(text))
+    if product and product != "已选商品" and not _LANGUAGE_TOKEN.fullmatch(product):
+        masked = masked.replace(product, "\ufffc" * len(product))
+    result = []
+    for match in _LANGUAGE_TOKEN.finditer(masked):
+        before, after = masked[:match.start()], masked[match.end():]
+        if (_KEEP_LANGUAGE.search(before) or re.match(r"\s*(?:原文|原句|商标|品牌|名称|商品名|单词|学习|教材|课程|词典|不变|照旧)", after)
+                or re.search(r"(?:不要|禁止|不用|不使用|别用)\s*$", before)):
+            continue
+        standalone = re.search(r"(?:^|[，,；;。\n])\s*(?:请)?\s*$", before) and re.match(r"\s*(?:[，,；;。！!\n]|$)", after)
+        tagged = match[0].lower() in _KNOWN_TAGS
+        if standalone or _LANGUAGE_PREFIX.search(before) or _LANGUAGE_SUFFIX.match(after) or tagged:
+            result.append(match)
+    return result
+
+
 def find_target_language(text: str) -> str | None:
-    if not text:
-        return None
-    text = _LABELED_ID.sub(" ", unquoted(text))
-    for phrase, code in _LANGUAGE_ALIASES:
-        if phrase in text:
-            return code
-    match = _BCP47_TAG.search(text)
-    if match:
-        return normalize_slots({"target_language": match.group(1)})["target_language"]
-    return None
+    languages = set()
+    for match in _language_spans(text):
+        code = _LANGUAGE_CODES.get(match[0].casefold(), match[0])
+        languages.add(normalize_slots({"target_language": code})["target_language"])
+    if len(languages) > 1:
+        raise PlanningClarification("存在多个输出语种，请明确本次目标语种。", "target_language")
+    return next(iter(languages), None)
 
 
-def language_revision_slots(text: str) -> dict[str, str]:
+def language_revision_slots(text: str) -> dict[str, str | None]:
     stripped = (text or "").strip()
     if not stripped:
         return {}
+    if re.fullmatch(r"(?:请)?(?:清空|取消|重置)(?:目标)?(?:语种|语言)|(?:目标)?(?:语种|语言)(?:改为|恢复)?(?:默认|跟随市场)", stripped):
+        return {"target_language": None}
     lang = find_target_language(stripped)
     if not lang:
         return {}
-    cleaned = stripped
-    for phrase, _ in _LANGUAGE_ALIASES:
-        cleaned = cleaned.replace(phrase, "")
-    cleaned = _BCP47_TAG.sub("", cleaned)
-    for filler in ("目标语种", "目标语言", "语种", "语言", "换成", "改为", "改成", "修改为", "修改成", "调整为", "调整成", "脚本", "口播", "文案", "请", "把", "将", "为"):
+    cleaned = _LANGUAGE_TOKEN.sub("", stripped)
+    cleaned = re.sub(r"\b(?:only|in|language)\b", "", cleaned, flags=re.I)
+    for filler in ("目标语种", "目标语言", "语种", "语言", "换成", "改为", "改成", "修改为", "修改成", "调整为", "调整成", "脚本", "口播", "文案", "请", "把", "将", "为", "要求", "全程", "全文", "使用", "改用", "仅用", "用", "输出"):
         cleaned = cleaned.replace(filler, "")
     if re.fullmatch(r"[\s，,；;。！!：:=]*", cleaned):
         return {"target_language": lang}
@@ -402,6 +433,8 @@ def revision_fields(text: str, create_content: bool) -> dict[str, object]:
             continue
         clause = cost_language_revision(part, create_content)
         if not clause:
+            if re.search(r"(?:写|制作|生成|创作).{0,24}(?:文案|口播|脚本|内容|视频|图片)", unquoted(part)):
+                return {}
             clause = explicit_revision_slots(part)
             if not {"product_id", "region", "target_language"}.intersection(clause):
                 return {}
@@ -409,28 +442,93 @@ def revision_fields(text: str, create_content: bool) -> dict[str, object]:
     return fields
 
 
+def replacement_bindings(text: str, current: Mapping[str, object]) -> dict[str, object]:
+    """A replacement request can name a new product. Do not silently carry an older ID across it."""
+    source = without_media_fields(text)
+    updates = {}
+    markets = request_regions(source)
+    if len(markets) == 1:
+        updates["region"] = markets[0]
+    if identifier := explicit_product_id(source, {}):
+        updates["product_id"] = identifier
+    elif current.get("product_id") or current.get("product"):
+        change = re.search(r"(?:^|[，,；;。\n])\s*(?:请)?(?:把)?(?:商品|产品)(?:改为|改成|换成|调整为)\s*", unquoted(source))
+        if change:
+            keyword = _find_keyword(source[change.end():])
+            if not keyword:
+                raise PlanningClarification("请明确新商品关键词或商品编号。", "product")
+            updates.update(product=keyword, product_id=None)
+        elif re.search(r"(?:为|给)[^，,。；;\n]{1,80}(?:写|制作|生成)|(?:写|制作|生成).{0,6}关于", unquoted(source)):
+            keyword = _find_keyword(source)
+            if keyword and keyword != current.get("product"):
+                updates.update(product=keyword, product_id=None)
+    return updates
+
+
+def _replace_spans(text: str, replacements: list[tuple[int, int, str]]) -> str:
+    for start, end, value in sorted(replacements, reverse=True):
+        text = text[:start] + value + text[end:]
+    return text
+
+
 def creative_requirements(text: str, language: str, binding: Mapping[str, object]) -> str:
-    # The verified brief carries the current identity. Old search instructions must not rebind it.
-    text = _BUDGET.sub("", _PRICE.sub("", text))
-    if binding.get("product_id"):
-        text = _LABELED_ID.sub("已选商品", text)
-        markets = request_regions(text)
-        if binding.get("region") and len(markets) == 1 and markets[0] != binding["region"]:
-            field = r"((?:目标)?(?:地区|市场|国家)" + _CHANGE + ")" + _REGION_NAME
-            text = re.sub(field, lambda m: m[1] + str(binding["region"]), text)
-            text = re.sub(_REGION_NAME + r"(?=市场|地区)", lambda _: str(binding["region"]), text)
-    return language_directives(text, language).strip(" ，,；;。")
+    # Work on spans of the original input so quoted copy and product names stay literal.
+    masked = unquoted(text)
+    changes = []
+    for pattern in (_PRICE, _BUDGET, _LABELED_ID):
+        for match in pattern.finditer(masked):
+            changes.append((*match.span(), "已选商品" if pattern is _LABELED_ID else ""))
+        masked = pattern.sub(lambda m: " " * len(m[0]), masked)
+    text = _replace_spans(text, changes)
+    if binding.get("product_id") and binding.get("region"):
+        markets = region_matches(text)
+        if len({canonical_region(m[0]) for m in markets}) == 1:
+            text = _replace_spans(text, [(*m.span(), str(binding["region"])) for m in markets
+                                         if canonical_region(m[0]) != binding["region"]])
+    product = str(binding.get("product") or "")
+    return language_directives(text, language, product).strip(" ，,；;。")
 
 
-def language_directives(text: str, language: str) -> str:
-    aliases = "|".join(re.escape(term) for term, _ in _LANGUAGE_ALIASES)
-    tag = r"[A-Za-z]{2}(?:-[A-Za-z]{2})?"
-    language_field = r"(?:目标)?(?:语种|语言)" + _CHANGE + f"(?:{aliases}|{tag})(?![A-Za-z])"
-    text = re.sub(language_field, lambda _: f"目标语种 {language}", text)
-    target = f"(?:{aliases}|{_BCP47_TAG.pattern})"
-    text = re.sub(rf"((?:使用|采用|改用|用|以)\s*){target}(?![A-Za-z])", lambda m: m[1] + language, text)
-    return re.sub(rf"{target}(?=\s*(?:的)?(?:版|口播|脚本|文案|视频|内容|字幕|配音|旁白|解说))",
-                  lambda _: language, text)
+def language_directives(text: str, language: str, product: str | None = None) -> str:
+    return _replace_spans(text, [(*m.span(), language) for m in _language_spans(text, product)])
+
+
+_CREATIVE_FORMAT = re.compile(
+    r"(?:\d+(?:\.\d+)?|[一二三四五六七八九十百两]+)\s*(?:分钟|秒|字|段式|个镜头|句|幕)(?:左右|以内)?"
+    r"|口播脚本|短视频|分镜脚本|口播|脚本|文案|字幕|旁白|竖屏|横屏|三段式|第一人称|第三人称"
+    r"|轻松|活泼|幽默|简洁|简短|温馨|温柔|专业|自然|亲切|有趣|口语化|俏皮|正式|快节奏|慢节奏|悬念开头|问答式")
+_AUDIENCE = re.compile(r"(?:面向|受众|目标人群|目标用户|针对)\s*[:：]?\s*[^，,。；;并且用讲写说推展]{1,30}")
+_PRODUCT_DETAIL = re.compile(r"突出|强调|主打|表现|特性|功能|效果|材质|规格|卖点|限价|折扣|价格|型号|品牌|[0-9]+\s*(?:ml|kg|gb|毫升|克|瓦)", re.I)
+
+
+def transferable_requirements(text: str, old_names: set[str], media: bool) -> tuple[str, bool]:
+    """Keep identifiable production constraints. Unknown clauses require confirmation before quoting."""
+    source = creative_requirements(without_media_fields(text) if media else text, "", {})
+    source = _replace_spans(source, [(*m.span(), "") for m in region_matches(source)])
+    retained = []
+    uncertain = False
+    for clause in re.split(r"[，,。；;！!\n]", unquoted(source)):
+        part = clause.strip()
+        if not part:
+            continue
+        if (_AUDIENCE.fullmatch(part) and not _PRODUCT_DETAIL.search(part) and "\ufffc" not in part
+                and not any(name in part for name in old_names if name)):
+            retained.append(part)
+            continue
+        for name in sorted(old_names, key=len, reverse=True):
+            if name.isascii():
+                part = re.sub(r"(?<![A-Za-z0-9])" + re.escape(name) + r"(?![A-Za-z0-9])", "", part)
+            else:
+                part = part.replace(name, "")
+        if not re.search(r"不|避免|禁止|别", part):
+            retained.extend(match[0] for match in _CREATIVE_FORMAT.finditer(part))
+        rest = _CREATIVE_FORMAT.sub("", part)
+        rest = re.sub(r"已选商品|当前商品|这款|一款|商品|产品|请帮我|帮我|口吻|写作|创作|撰写|制作|生成|一段|一份|"
+                      r"要求|全程|全篇|全文|语种|语言|使用|采用|风格|语气|语调|文风|格式|时长|篇幅|图片|视频|内容|市场|地区|"
+                      r"[请为给写做用以的和并及、:：\s]", "", rest)
+        uncertain |= bool(rest)
+    purpose = "为当前商品制作图片和视频" if media else "为当前商品撰写文案"
+    return "，".join([purpose, *dict.fromkeys(retained)]), uncertain
 
 
 def explicit_revision_slots(text: str) -> dict[str, object]:
@@ -438,7 +536,7 @@ def explicit_revision_slots(text: str) -> dict[str, object]:
     text = without_media_fields(text)
     start = r"(?:^|[，,；;。\n])\s*(?:请)?(?:把)?\s*"
     product = re.search(start + r"(?:商品|产品)\s*(?:改为|改成|修改为|修改成|换成|调整为|调整成|[:：=])\s*([^，,；;。\n]+)", text)
-    identifier = re.search(start + r"(?:商品|产品)\s*(?:ID|编号)\s*(?:改为|改成|换成|[:：=])\s*([^，,；;。\n]+)", text, re.I)
+    identifier = re.search(start + r"(?:商品|产品)\s*(?:ID|编号)\s*(?:改为|改成|换成|[:：=])\s*([A-Za-z0-9][A-Za-z0-9_.:-]{0,95})(?=$|[\s，,；;。])", text, re.I)
     if identifier:
         updates["product_id"] = identifier.group(1).strip()
     elif product:
@@ -574,7 +672,7 @@ def _find_keyword(text: str) -> str | None:
     if end:
         cleaned = cleaned[:end.start()].strip()
     cleaned = re.sub(r"(?:的)?(?:口播脚本|口播|文案|脚本|视频|图片)$", "", cleaned).strip()
-    if cleaned in {"商品", "产品", "这件商品", "该商品", "这款商品", "已选商品", "同类", "同类商品", "同类选品"}:
+    if cleaned in {"商品", "产品", "这件商品", "该商品", "这款商品", "已选商品", "已选的商品", "当前商品", "选中商品", "同类", "同类商品", "同类选品"}:
         return None
     if len(list(QUOTED.finditer(cleaned))) > 1:
         raise PlanningClarification("存在多个商品词，请按市场分别指定。", "product")

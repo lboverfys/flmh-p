@@ -6,6 +6,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .regions import unquoted
+
 
 MEDIA_TERMINAL_STATUSES = {"SUCCEEDED", "MOCKED", "FAILED", "CANCELLED"}
 MEDIA_STATUSES = MEDIA_TERMINAL_STATUSES | {"QUEUED", "RUNNING", "SUBMISSION_UNKNOWN"}
@@ -36,9 +38,10 @@ class MediaOptions(BaseModel):
 
 def explicit_media_options(text: str) -> MediaOptions:
     values: dict[str, Any] = {}
+    masked = unquoted(text)
     for field, pattern in MEDIA_FIELD_PATTERNS.items():
-        for match in pattern.finditer(text):
-            raw = match.group(1).strip()
+        for match in pattern.finditer(masked):
+            raw = text[match.start(1):match.end(1)].strip()
             if field == "aspect_ratio":
                 values[field] = re.sub(r"\s+", "", raw).replace("：", ":")
             elif field == "duration_seconds":
@@ -52,8 +55,10 @@ def explicit_media_options(text: str) -> MediaOptions:
 
 
 def without_media_fields(text: str) -> str:
-    for pattern in MEDIA_FIELD_PATTERNS.values():
-        text = pattern.sub(" ", text)
+    masked = unquoted(text)
+    spans = [match.span() for pattern in MEDIA_FIELD_PATTERNS.values() for match in pattern.finditer(masked)]
+    for start, end in sorted(spans, reverse=True):
+        text = text[:start] + " " + text[end:]
     return text
 
 

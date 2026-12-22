@@ -23,6 +23,7 @@ from flmh_agent.domain.media_production import (
 )
 from flmh_agent.domain.planning import (
     CONTENT_TERMS, PlanningClarification, conflicting_fields, explicit_revision_slots, money_fields, revision_fields,
+    find_target_language, replacement_bindings, transferable_requirements,
 )
 from flmh_agent.domain.slots import default_language_for_region, normalize_slots, slot_patch
 from flmh_agent.domain.identity import UserIdentity, bind_identity, current_identity, run_resource_key
@@ -80,6 +81,8 @@ class AgentApplication:
         state: AgentState = {
             "run_id": run_id,
             "user_request": payload.user_request,
+            "original_user_request": payload.user_request,
+            "creative_request": payload.user_request,
             "slot_updates": payload.slot_updates,
             "revision": 0,
         }
@@ -333,11 +336,18 @@ class AgentApplication:
                 raise ValueError("media_updates require an existing product_media plan")
             text = revision.user_request or ""
             plan = values.get("plan", {})
+            current_slots = values.get("slot_values", {})
+            if revision.creative_requirements is not None and (
+                not values.get("creative_confirmation") or values.get("source_task_id") or text
+            ):
+                raise ValueError("只有换品待确认时可以单独补充本次创作要求。")
             try:
                 parsed = revision_fields(text, plan["create_content"]) if text and plan else {}
                 creation = plan.get("create_content", False) if parsed else any(term in text for term in CONTENT_TERMS)
                 money = money_fields(text, creation) if text else {}
                 conflicts = conflicting_fields(text, revision.slot_updates, creation) if text else set()
+                replacement = replacement_bindings(text, current_slots) if text and not parsed else {}
+                language = find_target_language(text) if text and "target_language" not in revision.slot_updates else None
             except PlanningClarification as clarification:
                 # Reject an ambiguous edit without invalidating a still usable quote.
                 return {**_snapshot_response(run_id, previous), "status": "needs_input",
@@ -346,6 +356,7 @@ class AgentApplication:
             rerun = bool(re.fullmatch(r"(?:请)?(?:重跑|重试)(?:失败的?)?(?:图片|视频|媒体|任务|节点|子图|流程)?[。！!]?", text))
             contextual_media_edit = bool(plan.get("content_type") == "product_media" and (
                 media or values.get("media_origin_run") or media_updates or revision.slot_updates or parsed or rerun
+                or revision.creative_requirements is not None
                 or text and re.search(r"改为|改成|修改为|修改成|调整为|调整成|提示词|时长|比例", text)
             ))
             if contextual_media_edit and text:
@@ -357,13 +368,18 @@ class AgentApplication:
             supplied = {**parsed, **revision.slot_updates}
             inherited = dict(values.get("slot_overrides", {}))
             if user_request != values["user_request"]:
+                conflicts.update(k for k, value in replacement.items() if k in supplied and normalize_slots(supplied)[k] != value)
+                supplied = {**replacement, **supplied}
+                if "target_language" not in supplied and language:
+                    inherited.pop("target_language", None)
+                if "product" in replacement or replacement.get("product_id"):
+                    inherited.pop("product", None)
                 for amount, unit in (("product_max_price", "product_currency"), ("budget_max", "budget_currency")):
                     if amount in money:
                         inherited.pop(amount, None)
                         inherited.pop(unit, None)
             else:
                 conflicts.update(set(values.get("input_conflicts", [])) - supplied.keys())
-            current_slots = values.get("slot_values", {})
             updates = slot_patch(current_slots, supplied)
             if "input_conflicts" not in values:
                 # Older selections filled this slot from the product price without a user-specified cap unit.
@@ -398,7 +414,8 @@ class AgentApplication:
                       and not (updates.get("region") or inherited.get("region"))
                       and len({q.get("currency") for q in capped}) > 1):
                     conflicts.add("product_currency")
-            binding_changed = bool({"product_id", "region", "product"}.intersection(updates))
+            binding_changed = any(key in updates and updates[key] != current_slots.get(key)
+                                  for key in ("product_id", "region", "product"))
             if values.get("source_task_id") and (binding_changed or user_request != values["user_request"]):
                 raise RunConflictError("转交运行必须沿用原成稿与商品，换品或更改市场需要重新选品并生成成稿")
             previous_options = {key: value for key, value in (plan.get("media_options") or {}).items() if value is not None}
@@ -440,25 +457,61 @@ class AgentApplication:
                 choices = {choice["query"]["query_id"]: choice} if choice else {}
             if "product" in updates and current_slots.get("product_id") and "product_id" not in updates:
                 raise ValueError("更换搜索词时请清空原商品编号，或同时选择新编号")
+            if (updates.get("product_id") and updates["product_id"] != current_slots.get("product_id")
+                    and not choice and "product" not in supplied and current_slots.get("product")):
+                # Direct replacement is not a selection from the old search.
+                updates["product"] = None
+            changed_item = bool(
+                ("product_id" in updates and current_slots.get("product_id") and updates["product_id"] != current_slots["product_id"])
+                or ("product" in updates and current_slots.get("product") and updates["product"] != current_slots["product"])
+                or ("region" in updates and current_slots.get("region") and updates["region"] != current_slots["region"])
+                or (choice and updates.get("product_id") and len({q.get("region") for q in plan.get("queries", [])
+                                                                if q.get("tool_kind") == "product_search"}) > 1)
+            )
+            if changed_item and revision.creative_requirements is not None:
+                raise ValueError("请先完成商品和市场的修订，再确认当前创作要求。")
+            creative = values.get("creative_request", values["user_request"])
+            clarify = values.get("creative_confirmation", False)
+            if user_request != values["user_request"]:
+                creative, clarify = user_request, False
+            elif revision.creative_requirements is not None:
+                creative, clarify = revision.creative_requirements, False
+            elif plan.get("create_content") and not values.get("source_task_id") and (
+                changed_item or "creative_request" not in values and values.get("revision", 0) > 0
+            ):
+                old_names = {current_slots.get("product"), current_slots.get("product_id"),
+                             values.get("selected_product", {}).get("title")}
+                old_names.update(q.get("keyword") for q in plan.get("queries", []))
+                creative, uncertain = transferable_requirements(
+                    creative, {name for name in old_names if name}, plan["content_type"] == "product_media"
+                )
+                clarify = clarify or uncertain or any(k in previous_options and k not in media_updates
+                                                      for k in ("image_prompt", "video_prompt"))
             overrides = {**inherited, **updates}
             currency = values.get("budget_currency_override") if user_request == values["user_request"] else None
             if "budget_currency" in updates:
                 currency = updates["budget_currency"]
             needs_requote = (bool(values.get("quote")) and not media and not _valid_pending_quote(values, run_id)
+                             or plan.get("create_content") and not media and "effective_requirements" not in values
                              or bool(values.get("content_brief")) and not media and values["content_brief"].get("rule_version") != RULE_VERSION
                              or "quote" in values.get("required_slots", [])
                              or values.get("business_code") == "PRODUCT_FACTS_CHANGED")
             if (not needs_requote and user_request == values["user_request"] and not updates and not media_updates
+                    and revision.creative_requirements is None
                     and conflicts == set(values.get("input_conflicts", []))
                     and not (media and rerun)):
                 return _snapshot_response(run_id, previous)
             state = {"run_id": run_id, "user_request": user_request, "slot_updates": updates, "budget_currency_override": currency,
+                     "original_user_request": values.get("original_user_request", values["user_request"]),
+                     "creative_request": creative, "creative_confirmation": clarify,
                      "market_choice": choice, "market_choices": choices, "candidate_source": candidate_source,
                      "ranking_selection": (values.get("ranking_selection", {}) if
                          overrides.get("product_id") == values.get("ranking_selection", {}).get("productId") else {}),
                      "slot_overrides": inherited, "input_conflicts": sorted(conflicts),
                      "revision": revision.expected_revision + 1}
             fingerprint_input = {"user_request": user_request, "slot_updates": overrides}
+            if creative != user_request:
+                fingerprint_input["creative_request"] = creative
             if currency:
                 fingerprint_input["budget_currency"] = currency
             async with self._tool_session() as tools:
@@ -491,10 +544,10 @@ class AgentApplication:
                                 video_prompt=source["videoPrompt"], aspect_ratio=source["aspectRatio"],
                                 duration_seconds=source["durationSeconds"], budget_max=plan["budget_max"],
                             ).model_dump(mode="json")
-                    if binding_changed:
+                    if changed_item:
                         previous_options = {k: v for k, v in previous_options.items() if k in {"aspect_ratio", "duration_seconds"}}
                     media_updates = {**previous_options, **media_updates}
-                    if "target_language" in updates:
+                    if changed_item or "target_language" in updates or revision.creative_requirements is not None:
                         # Rebuild generated prompts using the new brief. Keep only explicit media choices.
                         base_request = {}
                     state.update({
@@ -1018,6 +1071,7 @@ def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
         "readDecisions": values.get("read_decisions", []),
         "executionBatches": values.get("execution_batches", []),
         "slotValues": values.get("slot_values", {}),
+        "creativeRequirements": values.get("effective_requirements", ""),
         "targetLanguage": values.get("content_brief", {}).get("target_language") or values.get("slot_values", {}).get("target_language"),
         "slotVersion": values.get("slot_version", 0),
         "slotVersions": values.get("slot_versions", {}),
@@ -1097,6 +1151,10 @@ def _checkpoint_gap(run_id: str, snapshot: Any) -> str | None:
     if (state.get("run_id") != run_id or type(state.get("revision")) is not int
             or not state.get("request_fingerprint") or not state.get("user_request")):
         return "user_request"
+    if ((state.get("plan") or {}).get("create_content") and "effective_requirements" not in state
+            and not text and not media and state.get("confirmation", {}).get("confirmed") is not True
+            and not pending.intersection({"plan_request", "confirm_quote", "submit_content_task", "submit_media_run"})):
+        return "quote"
     if not pending.intersection({"create_quote", "request_confirmation", "confirm_quote",
                                  "submit_content_task", "submit_media_run", "read_task_status", "read_media_status"}):
         return None

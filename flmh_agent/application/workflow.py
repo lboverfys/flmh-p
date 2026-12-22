@@ -18,7 +18,7 @@ from flmh_agent.application.read_execution import ReadBudget, ReadFailure, failu
 from flmh_agent.domain.content import (
     RULE_VERSION, ContentBusinessError, bind_brief, build_content_request, fact_reference, matches_text_task, traceable,
 )
-from flmh_agent.domain.media_production import MediaOptions, MediaProductionRequest, matches_media_run, media_status, summarize_media
+from flmh_agent.domain.media_production import MediaOptions, MediaProductionRequest, matches_media_run, media_status, summarize_media, without_media_fields
 from flmh_agent.domain.models import AgentPlan, AgentState, ContentBrief, ProductQuery, ReadDecision
 from flmh_agent.domain.routing import execution_route, needs_candidates, next_read
 from flmh_agent.domain.planning import (
@@ -56,6 +56,7 @@ def build_workflow(
             overrides = {**state.get("slot_overrides", {}), **state.get("slot_updates", {})}
             return {**stale_facts(), "slot_values": normalize_slots(overrides), "slot_overrides": overrides,
                     "plan": {}, "slot_updates": {}, "required_slots": clarification.fields,
+                    "effective_requirements": "", "summary": "", "business_code": "",
                     "error": str(clarification), "query_failures": {}, "configuration_todos": [],
                     "read_incomplete": False, "quote": {}, "budget_ok": False, "confirmation_request": {}}
 
@@ -163,6 +164,20 @@ def build_workflow(
         for field in conflicts:
             effective[field] = None
         slots, changed = slot_changes(state.get("slot_values"), normalize_slots(effective))
+        requirements = ""
+        if plan.create_content:
+            source = state.get("creative_request", state["user_request"])
+            if plan.content_type == "product_media":
+                source = without_media_fields(source)
+            language = content_language(slots)
+            requirements = creative_requirements(source, language, slots)
+            if plan.knowledge_query:
+                # The original query can contain an obsolete product, language or price instruction.
+                if len(requirements) > 4000:
+                    raise PlanningClarification("请缩短创作要求后再检索规则。")
+                plan = plan.model_copy(update={"knowledge_query": requirements or "商品营销合规"})
+            if state.get("creative_request", state["user_request"]) != state["user_request"] or "target_language" in updates:
+                plan = plan.model_copy(update={"summary": "沿用当前查询关系，按已修订的商品和创作要求核对。"})
         for index, key in enumerate(("product_max_price", "product_currency")):
             if ({q: values[index] for q, values in local_prices.items()}
                     != {q: values[index] for q, values in previous_local_prices.items()}):
@@ -173,9 +188,10 @@ def build_workflow(
             invalidated.update(invalidated_conclusions({"product_id"}))
         if state.get("slot_overrides", {}).get("product") != overrides.get("product"):
             invalidated.update(("selected_product", "content_brief"))
-        if request_changed:
+        creative_changed = requirements != state.get("effective_requirements", "")
+        if request_changed or creative_changed:
             invalidated.update(("knowledge_result", "rule_cache", "content_brief"))
-        if state.get("quote") or request_changed or media_context:
+        if state.get("quote") or request_changed or creative_changed or media_context:
             invalidated.update(invalidated_conclusions({"budget_max"}))
         previous_request = state.get("last_user_request", state["user_request"])
         for name in ("product_history", "product_detail", "product_daily"):
@@ -193,7 +209,8 @@ def build_workflow(
             "invalidated": [name for name in INVALIDATION_ORDER if name in invalidated],
             "slot_version": int(state.get("slot_version", 0)) + int(bool(changed)),
             "slot_snapshot": _fingerprint(slot_input),
-            "input_snapshot": _fingerprint({"request": state["user_request"], "slots": slot_input}),
+            "effective_requirements": requirements,
+            "input_snapshot": _fingerprint({"request": state["user_request"], "slots": slot_input, "creative": requirements}),
             "last_user_request": state["user_request"],
             "plan": plan.model_dump(mode="json"),
             "execution_route": route,
@@ -398,8 +415,8 @@ def build_workflow(
             ]}
         query = state["plan"]["knowledge_query"]
         if state["plan"]["create_content"]:
-            lang = content_language(state)
-            query = f"{creative_requirements(query, lang, state['slot_values'])} 目标语种 {lang}"
+            slots = state["slot_values"]
+            query = f"{slots['region']} {slots.get('product') or slots.get('product_id') or ''} 目标语种 {content_language(slots)} {query}"
         loaded = await load_evidence(state, query, state.get("knowledge_cache_key"), state.get("knowledge_result"), budget)
         return {"knowledge_result": loaded["result"], "knowledge_cache_key": loaded["key"],
                 "query_outcomes": {"knowledge": "SUCCEEDED" if loaded["result"]["chunks"] else "EMPTY"}}
@@ -424,7 +441,7 @@ def build_workflow(
     async def search_products(state: AgentState) -> dict[str, Any]:
         budget = read_budget(state)
         products = guarded("products", lambda: query_products(state, budget))
-        if not state["plan"].get("knowledge_query"):
+        if not state["plan"].get("knowledge_query") or state.get("creative_confirmation"):
             return read_result(await products, budget)
         # These reads are independent. Only the content brief combines product facts with rule evidence.
         knowledge = guarded("knowledge", lambda: retrieve_knowledge(state, budget))
@@ -640,24 +657,26 @@ def build_workflow(
                 result.update(required_slots=["budget_max"], error="请明确生产预算上限，尚未创建报价或任务。")
             elif state["plan"]["content_type"] == "product_script" and budget < 0.01:
                 result.update(required_slots=["budget_max"], error="文本生产预算上限至少为 0.01，尚未创建报价或任务。")
+            if state.get("creative_confirmation"):
+                result.update(required_slots=[*result.get("required_slots", []), "creative_requirements"],
+                              error="商品或市场已改变。请确认保留的通用要求，补充仍适用的卖点或引用。尚未报价。")
         return result
 
-    def content_language(state: AgentState) -> str:
-        explicit_lang = state.get("slot_values", {}).get("target_language") or state["plan"].get("target_language")
-        return explicit_lang or default_language_for_region(
-            state.get("slot_overrides", {}).get("region") or selected_query_region(state),
+    def content_language(slots: Mapping[str, Any]) -> str:
+        return slots.get("target_language") or default_language_for_region(
+            slots.get("region"),
             settings.agent_region_language_map_json if settings else None,
             settings.agent_default_language if settings else "en-US",
         )
 
     async def prepare_content_request(state: AgentState, budget: ReadBudget) -> dict[str, Any]:
-        effective_lang = content_language(state)
-        requirements = creative_requirements(state["user_request"], effective_lang, state["slot_values"])
+        effective_lang = content_language(state["slot_values"])
+        requirements = state["effective_requirements"]
         knowledge = state.get("knowledge_result", {})
         rule_cache = state.get("rule_cache", {})
         if knowledge_query and state["plan"]["content_type"] == "product_script" and not state["plan"].get("knowledge_query"):
             facts = state["decision_facts"]
-            query = (f"{facts['region']} {facts.get('category') or ''} {effective_lang} 营销合规 价格折扣 "
+            query = (f"{facts['region']} {facts.get('category') or ''} {facts['title']} {effective_lang} 营销合规 价格折扣 "
                      f"销量 规格 达人覆盖 绝对化承诺 {requirements}")
             rule_cache = await load_evidence(state, query, rule_cache.get("key"), rule_cache.get("result"), budget)
             knowledge = rule_cache["result"]
@@ -1151,13 +1170,10 @@ def _media_specification(state: AgentState) -> dict[str, Any]:
     context = state.get("media_revision_context")
     product_context = (f"商品ID：{product['id']}\n商品：{product.get('title', product['id'])}\n目标地区：{region}\n"
                        f"数据来源：{product.get('source')}\n来源引用：{product.get('sourceRef')}\n")
-    if context and context["request"]:
+    if (context and context["request"] and context["request"]["product_id"] == str(product["id"])
+            and context["slots"].get("product") == state["slot_values"].get("product")
+            and context["slots"].get("region") == region):
         specification = dict(context["request"])
-        if (specification["product_id"] != str(product["id"])
-                or context["slots"].get("product") != state["slot_values"].get("product")
-                or context["slots"].get("region") != region):
-            specification.update(image_prompt=product_context + "制作商品图片。",
-                                 video_prompt=product_context + "根据商品图片制作视频。")
     else:
         specification = {"image_prompt": product_context + state["content_brief"]["body"],
                          "video_prompt": product_context + state["content_brief"]["body"],
@@ -1165,8 +1181,13 @@ def _media_specification(state: AgentState) -> dict[str, Any]:
     options = MediaOptions.model_validate(state["plan"].get("media_options", {})).model_dump(exclude_none=True)
     for field, value in options.items():
         if field in {"image_prompt", "video_prompt"}:
-            if "target_language" in state.get("slot_overrides", {}):
-                value = language_directives(value, state["content_brief"]["target_language"])
+            # The approved script excerpt in a default handoff prompt is literal source material.
+            reference = (" 商业棚拍展示图 参考要点 " if field == "image_prompt" else " 拍摄短视频展示画面 卖点参考 ")
+            if state.get("source_task_id") and value == state.get("handoff_options", {}).get(field) and reference in value:
+                prefix, excerpt = value.split(reference, 1)
+                value = f"{prefix}{reference}「{excerpt}」"
+            else:
+                value = language_directives(value, state["content_brief"]["target_language"], product.get("title"))
             specification[field] = product_context + value
         else:
             specification[field] = value
@@ -1515,6 +1536,10 @@ def _bind_plan_slots(plan: AgentPlan, explicit: dict[str, Any], *, currency: str
                 query.query_id == "alternative" and query.depends_on == ["primary"] and market == plan.queries[0].region
             ):
                 overrides.update(fields)
+                if not market and len(markets) > 1 and previous_region and region != previous_region:
+                    overrides.pop("keyword", None)
+                if "keyword" in overrides and overrides["keyword"] != query.keyword:
+                    overrides["category"] = None
                 if "max_price" in fields and fields["max_price"] is None and "currency" not in fields and query.max_price is not None:
                     overrides["currency"] = None
             if clear_caps and query.max_price is not None:
