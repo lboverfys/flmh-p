@@ -22,7 +22,7 @@ from flmh_agent.domain.media_production import (
     MEDIA_TERMINAL_STATUSES, MediaProductionRequest, explicit_media_options, matches_media_run, media_status,
 )
 from flmh_agent.domain.planning import (
-    CONTENT_TERMS, PlanningClarification, conflicting_fields, explicit_revision_slots, money_fields, revision_fields,
+    PlanningClarification, conflicting_fields, content_requested, explicit_revision_slots, money_fields, revision_fields,
     find_target_language, replacement_bindings, transferable_requirements,
 )
 from flmh_agent.domain.slots import default_language_for_region, normalize_slots, slot_patch
@@ -344,7 +344,7 @@ class AgentApplication:
                 raise ValueError("只有换品待确认时可以单独补充本次创作要求。")
             try:
                 parsed = revision_fields(text, plan["create_content"]) if text and plan else {}
-                creation = plan.get("create_content", False) if parsed else any(term in text for term in CONTENT_TERMS)
+                creation = plan.get("create_content", False) if parsed else content_requested(text)
                 money = money_fields(text, creation) if text else {}
                 conflicts = conflicting_fields(text, revision.slot_updates, creation) if text else set()
                 replacement = replacement_bindings(text, current_slots) if text and not parsed else {}

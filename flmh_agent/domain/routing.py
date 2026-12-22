@@ -7,8 +7,8 @@ from typing import Any, Protocol
 
 from .models import AgentPlan, ProductQuery, ReadDecision
 from .planning import (
-    CONTENT_TERMS, CREATOR_COUNT_TERMS, CREATOR_QUERY_TERMS, DAILY_TERMS, HISTORY_TERMS,
-    RAG_INTENT_TERMS, Planner, PlanningClarification, RuleBasedPlanner, explicit_product_id, requested_window, wants_trend,
+    CREATOR_COUNT_TERMS, CREATOR_QUERY_TERMS, DAILY_TERMS, HISTORY_TERMS,
+    RAG_INTENT_TERMS, Planner, PlanningClarification, RuleBasedPlanner, content_requested, explicit_product_id, requested_window, wants_trend,
 )
 from .regions import canonical_region, request_regions, unquoted
 
@@ -35,7 +35,7 @@ class AdaptivePlanner:
         text = user_request.strip()
         identifier = explicit_product_id(text, slots)
         instructions = unquoted(text)
-        content = any(term in instructions for term in CONTENT_TERMS)
+        content = content_requested(text)
         conditional = bool(_CONDITIONAL.search(instructions) or _EMPTY_ALTERNATIVE.search(instructions))
         # A labelled identifier is authoritative. Descriptive words and IDs are never interchangeable.
         if identifier and not conditional and not content and not any(term in text for term in RAG_INTENT_TERMS):
@@ -83,8 +83,8 @@ class AdaptivePlanner:
                         fallback = second.queries[0]
                         if self.rules.max_queries < 2:
                             raise PlanningClarification("当前查询上限不足以执行两个条件分支，请缩小范围。")
-                        if not primary.keyword:
-                            raise PlanningClarification("请明确首选商品检索词。", "product")
+                        if not primary.keyword and not primary.category:
+                            raise PlanningClarification("请明确首选商品检索词或类目。", "product")
                         if ((unlimited and (inherit or fallback.max_price is not None))
                                 or inherit and (primary.max_price is None or fallback.region != primary.region
                                                 or fallback.max_price is not None and fallback.max_price != primary.max_price
@@ -95,7 +95,7 @@ class AdaptivePlanner:
                                 raise PlanningClarification("请明确备用市场的限价和币种，或注明不限价。")
                             fallback = fallback.model_copy(update={"max_price": primary.max_price, "currency": primary.currency})
                         if not fallback.keyword and not fallback.category:
-                            fallback = fallback.model_copy(update={"keyword": primary.keyword})
+                            fallback = fallback.model_copy(update={"keyword": primary.keyword, "category": primary.category})
                         return AgentPlan(summary="首个查询没有合格结果时再查询指定备选项。",
                                          queries=[primary.model_copy(update={"query_id": "primary"}),
                                                   fallback.model_copy(update={"query_id": "alternative", "depends_on": ["primary"]})],
@@ -111,8 +111,9 @@ class AdaptivePlanner:
                 if any(t in text for t in CREATOR_QUERY_TERMS):
                     suffix += "关联达人"
                 return await self.rules.plan(initial + suffix, slots)
-        if not self.model or (identifier and not conditional) or (
-            not conditional and len(request_regions(text)) > 1 and not re.search(r"同类|品类|类目", instructions)
+        if not self.model or not conditional and (
+            identifier or len(request_regions(text)) > 1 or wants_trend(text)
+            or any(term in instructions for term in CREATOR_QUERY_TERMS)
         ):
             return await self.rules.plan(text, slots)
         simple = not conditional and not content and len(request_regions(text)) <= 1 and (

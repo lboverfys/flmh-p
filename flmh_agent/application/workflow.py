@@ -97,7 +97,7 @@ def build_workflow(
         only_ids = bool(plan.queries) and all(query.product_id for query in plan.queries)
         supplied_id = explicit_product_id(state["user_request"], overrides)
         if supplied_id and (direct_id or plan.queries):
-            regions = request_regions(state["user_request"])
+            regions = request_regions(without_media_fields(state["user_request"]))
             if len(regions) == 1:
                 overrides.setdefault("region", regions[0])
             if not only_ids and plan.queries:
@@ -274,7 +274,8 @@ def build_workflow(
             result.update(required_slots=["user_request"], error="请为已选市场和商品填写脚本需求。")
         elif conflicts:
             fields = {"product_currency": "商品限价币种", "product_max_price": "商品限价", "region": "商品市场",
-                      "product_id": "商品编号", "budget_max": "创作预算", "budget_currency": "创作预算币种"}
+                      "product_id": "商品编号", "budget_max": "创作预算", "budget_currency": "创作预算币种",
+                      "target_language": "目标语种"}
             result.update(required_slots=sorted(conflicts),
                           error="条件冲突或缺少可靠依据，请明确" + "、".join(fields.get(k, k) for k in sorted(conflicts)) + "。尚未报价。")
         elif any(q.tool_kind == "product_search" and not (q.keyword or q.category or q.category_from_query)

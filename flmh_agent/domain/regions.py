@@ -15,8 +15,9 @@ _REGION = re.compile(REGION_NAME)
 QUOTED = re.compile(r"""“[^”\n]*”|「[^」\n]*」|‘[^’\n]*’|"[^"\n]*"|(?<![a-zA-Z])'[^'\n]*'(?![a-zA-Z])""")
 LABELED_ID = re.compile(r"(?:(?:商品|产品)\s*(?:ID(?![A-Za-z0-9_-])|编号|标识)|product\s*ID(?![A-Za-z0-9_-]))"
                         r"\s*[:：=]?\s*([A-Za-z0-9][A-Za-z0-9_.:-]{0,95})(?![A-Za-z0-9_.:-])", re.I)
-_MARKET_PREFIX = re.compile(r"(?:^|[，,；;。、/]|市场|地区|国家|站点|查询|搜索|查找|查看|对比|比较|推荐|选品|"
-                            r"改为|换成|改成|分别|以及|查|找|搜|看|在|为|给|和|与|及|到)\s*[:：=]?\s*$")
+_MARKET_PREFIX = re.compile(r"(?:(?:^|[，,；;。、])\s*(?:请帮我|请|帮我)?(?:在|为|给)?|市场|地区|国家|站点|"
+                            r"查询|搜索|查找|查看|对比|比较|推荐|选品|改为|换成|改成|分别|查|找|搜|看)\s*[:：=]?\s*$")
+_MARKET_JOIN = re.compile(r"\s*(?:和|与|及|以及|、|/|,|，)\s*")
 
 
 def unquoted(text: str) -> str:
@@ -30,8 +31,9 @@ def region_matches(text: str) -> list[re.Match]:
     for match in _REGION.finditer(clean):
         if match[0].isascii():
             before, after = clean[:match.start()], clean[match.end():]
+            joined = result and _MARKET_JOIN.fullmatch(before[result[-1].end():])
             if re.search(r"\d\s*$", before) or not (
-                _MARKET_PREFIX.search(before) or re.match(r"\s*(?:市场|地区|站点|站\b)", after)
+                joined or _MARKET_PREFIX.search(before) or re.match(r"\s*(?:市场|地区|站点|站\b)", after)
             ):
                 continue
         result.append(match)
