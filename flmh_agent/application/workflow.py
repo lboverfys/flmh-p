@@ -820,7 +820,7 @@ def build_workflow(
         if brief.get("ranking_selection"):
             # The current publication may advance during quoting. The original entry must stay identical.
             expected_facts = {**expected_facts, "buildId": actual_facts["buildId"]}
-        if (not snapshot.get("inputDigest") or not snapshot.get("pricingVersion")
+        if (quote.get("productId") != product["id"] or not snapshot.get("inputDigest") or not snapshot.get("pricingVersion")
                 or snapshot.get("budgetCurrency") != quote.get("currency")
                 or actual_facts != expected_facts or verified.get("rankingSelection") != brief.get("ranking_selection")
                 or any(verified.get(field) != reference[field] for field in
@@ -835,10 +835,13 @@ def build_workflow(
         dependencies = _dependencies(state, "quote")
         if media_request:
             dependencies["media_request"] = dict(dependencies["quote"])
-        if budget_currency and quote.get("currency") != budget_currency:
-            raise ContentBusinessError(422, "BUDGET_CURRENCY_MISMATCH")
-        if budget is None or amount > Decimal(str(budget)):
-            raise ContentBusinessError(422, "BUDGET_EXCEEDED")
+        wrong_unit = budget_currency and quote.get("currency") != budget_currency
+        if wrong_unit or budget is None or amount > Decimal(str(budget)):
+            # A pending receipt is different from a 422 refusal. Close it before exposing an editable run.
+            closed = await tools.invalidate_quote(scope, quote_id)
+            if closed.get("status") != "CANCELLED":
+                raise RuntimeError("unaffordable quote was not closed")
+            raise ContentBusinessError(422, "BUDGET_CURRENCY_MISMATCH" if wrong_unit else "BUDGET_EXCEEDED")
         prompt = {
             "kind": "budget_confirmation",
             "revision": scope["revision"],

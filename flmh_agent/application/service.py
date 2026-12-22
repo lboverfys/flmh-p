@@ -220,7 +220,7 @@ class AgentApplication:
             if write_options and "plan_request" in previous.next:
                 # Planning failed or was interrupted. Its replacement plan may be read-only.
                 result = await graph.ainvoke(None, config=graph_config, interrupt_before=["create_quote"])
-                if not result["plan"]["create_content"]:
+                if result.get("required_slots") or not result["plan"]["create_content"]:
                     return _response(run_id, result)
                 previous = await graph.aget_state(graph_config)
                 if "create_quote" not in previous.next:
