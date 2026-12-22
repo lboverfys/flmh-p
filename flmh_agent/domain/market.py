@@ -10,7 +10,7 @@ from .content import fact_reference
 from .regions import unquoted
 from .selection import compare_candidates, identify_variants, screen_candidate
 
-RULE_VERSION = "market-selection-v2"
+RULE_VERSION = "market-selection-v3"
 
 
 def _check_window(metrics: Mapping[str, Any], cutoff: datetime, days: int) -> None:
@@ -154,22 +154,25 @@ def choose_market_product(decision: Mapping[str, Any], product_id: str, region: 
     choice = matches[0]
     scope = next((scope for scope in decision.get("scopes", []) if scope["query"] == choice["query"]
                   and scope["as_of"] == choice["as_of"]), None)
-    if (decision.get("ruleVersion") != RULE_VERSION or not scope or "catalog" not in scope.get("versions", {})
-            or not complete_choice(choice)):
+    verified = {**choice, "versions": (scope or {}).get("versions"), "ruleVersion": decision.get("ruleVersion")}
+    if not complete_choice(verified):
         raise ValueError("候选缺少当前筛选规则或快照版本，请先刷新选品结果。")
-    return {**choice, "versions": scope["versions"], "ruleVersion": RULE_VERSION}
+    return verified
 
 
 def complete_choice(choice: Mapping[str, Any]) -> bool:
     query = choice.get("query") or {}
-    return bool(choice.get("eligible") is True and choice.get("as_of") and query.get("query_id")
+    facts = choice.get("facts") or {}
+    return bool(choice.get("ruleVersion") == RULE_VERSION and type((choice.get("versions") or {}).get("catalog")) is int
+                and choice.get("eligible") is True and choice.get("as_of") and query.get("query_id")
                 and choice.get("region") == query.get("region") and choice.get("productId")
-                and choice.get("facts") and choice.get("checks") and "identity" in choice
+                and choice.get("productId") == facts.get("id") and choice.get("region") == facts.get("region")
+                and choice.get("checks") and "identity" in choice
                 and choice.get("metrics") and isinstance(choice.get("requiredMetrics"), list)
                 and type(choice.get("windowDays")) is int and 1 <= choice["windowDays"] <= 90)
 
 
 def same_choice(choice: Mapping[str, Any], product: Mapping[str, Any]) -> bool:
     current = fact_reference(product)
-    return (choice.get("ruleVersion") == RULE_VERSION and complete_choice(choice)
+    return (complete_choice(choice)
             and all(choice["facts"].get(key) == value for key, value in current.items() if key != "buildId"))

@@ -28,7 +28,7 @@ from flmh_agent.domain.planning import (
 from flmh_agent.domain.regions import request_regions
 from flmh_agent.domain.product_trend import compare_product_snapshots
 from flmh_agent.domain.selection import binding_issue, search_term
-from flmh_agent.domain.market import candidate_group, complete_choice, market_decision, required_metrics, same_choice
+from flmh_agent.domain.market import RULE_VERSION as SELECTION_RULE, candidate_group, complete_choice, market_decision, required_metrics, same_choice
 from flmh_agent.domain.slots import (
     INVALIDATION_ORDER, SLOT_NAMES, SLOT_DEPENDENCIES,
     default_language_for_region, invalidated_conclusions, normalize_slots, slot_changes,
@@ -107,7 +107,6 @@ def build_workflow(
         clear_caps = all(key in updates and updates[key] is None for key in ("product_max_price", "product_currency"))
         plan = _bind_plan_slots(plan, explicit, currency=state.get("budget_currency_override"), clear_caps=clear_caps,
                                 previous_region=state.get("slot_values", {}).get("region"))
-        bound_queries = [query.model_dump() for query in plan.queries]
         _validate_plan_content(plan)
         if plan.queries:
             requested_window(state["user_request"])
@@ -115,14 +114,20 @@ def build_workflow(
         effective = dict(overrides)
         # Candidate defaults are scoped to this selection and must not become permanent overrides.
         choice = state.get("market_choice") or {}
-        if (choice and choice.get("productId") == effective.get("product_id")
+        if (complete_choice(choice) and choice.get("productId") == effective.get("product_id")
                 and choice.get("region") == effective.get("region")):
             effective.setdefault("product", choice["query"].get("keyword"))
-            if state.get("candidate_source") and not any(
+            if (state.get("candidate_source") or request_changed) and not any(
                 query.max_price is not None for query in plan.queries if query.region == choice["region"]
             ):
                 effective.setdefault("product_max_price", choice.get("appliedLimit", choice["query"].get("max_price")))
                 effective.setdefault("product_currency", choice.get("appliedCurrency", choice["query"].get("currency")))
+                plan = plan.model_copy(update={"queries": [
+                    query.model_copy(update={"max_price": effective["product_max_price"], "currency": effective["product_currency"]})
+                    if query.tool_kind == "product_search" and query.region == choice["region"] else query
+                    for query in plan.queries
+                ]})
+        bound_queries = [query.model_dump() for query in plan.queries]
         if direct_id or only_ids:
             # A direct ID lookup has no catalog filter from which to recover an explicit unit-price cap.
             amounts = money_fields(state["user_request"], plan.create_content)
@@ -232,7 +237,8 @@ def build_workflow(
             "required_slots": [],
             "business_code": "",
             "decision_facts": {},
-            "market_decision": state.get("market_decision", {}) if state.get("market_choices") else {},
+            "market_decision": state.get("market_decision", {}) if state.get("candidate_source") or (
+                state.get("market_choices") and "product_results" not in invalidated) else {},
             "query_failures": {},
             "query_repairs": {},
             "query_outcomes": {} if "product_results" in invalidated else {
@@ -468,7 +474,7 @@ def build_workflow(
         adaptive = state.get("execution_route", {}).get("mode") == "REACT"
         choices = state.get("market_choices", {})
         active = state.get("market_choice") or {}
-        if (state.get("candidate_source") and not active or active and (
+        if (state.get("candidate_source") and not active or any(not complete_choice(row) for row in choices.values()) or active and (
             not complete_choice(active) or choices.get(active["query"]["query_id"]) != active
             or active["productId"] != product_id or active["region"] != slots["region"]
         )):
@@ -487,7 +493,7 @@ def build_workflow(
             versions["utcDate"] = datetime.now(timezone.utc).date().isoformat()
         days = requested_window(state["user_request"]) or next((q["trend_days"] for q in queries if q.get("trend_days")), 30)
         required = required_metrics(state["user_request"])
-        snapshot = _fingerprint({"queries": queries, "days": days, "condition": state["user_request"] if adaptive else None,
+        snapshot = _fingerprint({"selection_rule": SELECTION_RULE, "queries": queries, "days": days, "condition": state["user_request"] if adaptive else None,
                                  "product_id": product_id, "versions": versions, "compare": compare, "required": required,
                                  "choices": {key: row.get("productId") for key, row in choices.items()},
                                  "region": slots.get("region"), "currency": slots.get("product_currency"),
@@ -1319,7 +1325,7 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
                     if key != "ranking" or query.get("tool_kind") == "product_ranking"}
         if arguments.get("bound"):
             arguments["binding"] = (selection or {}).get("binding")
-        return _fingerprint({"query": query, "parameters": arguments, "versions": revision,
+        return _fingerprint({"selection_rule": SELECTION_RULE, "query": query, "parameters": arguments, "versions": revision,
                              "upstream": {dep: (completed_keys[dep], completed[dep]["products"] if completed[dep].get("chosen")
                                                 else completed[dep]) for dep in query.get("depends_on", [])}})
 
@@ -1371,12 +1377,16 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
                       and (selected or selection["compare"] and (arguments.get("keyword") or arguments.get("category"))))
             if market:
                 arguments.update(query_id=name, currency=query.get("currency"))
+                if selected:
+                    for field in ("keyword", "category"):
+                        if selected["query"].get(field):
+                            arguments.setdefault(field, selected["query"][field])
             key = cache_key(query, arguments=arguments, days=selection["days"] if market else None,
                             required=selection["required"] if market else None, choice=selected)
             catalog[name] = arguments, key
             if market and key not in previous:
                 positions[name] = len(requests)
-                requests.append(selected["query"] if selected else arguments)
+                requests.append(arguments)
         batch = (asyncio.create_task(budget.run(lambda: _candidate_batch(tools, requests, selection)))
                  if requests and selection else None)
 
@@ -1450,9 +1460,12 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
             if batch is not None and name in positions:
                 # A malformed market group does not invalidate other groups from the same verified batch.
                 selected = choices.get(name)
-                original = selected["query"] if selected else arguments
-                required = selected["requiredMetrics"] if selected else selection["required"]
-                group = candidate_group(original, await batch, positions[name], selection["days"], required)
+                required = selection["required"]
+                if selected:
+                    required = list(dict.fromkeys([*selected["requiredMetrics"], *required]))
+                # Re-screen every visible candidate under the current filters. The pinned selection retains
+                # its original, verified checks and must still match the same identity, facts and metrics.
+                group = candidate_group(arguments, await batch, positions[name], selection["days"], required)
                 if selected:
                     group = _chosen_group(group, selected, arguments)
                 return name, group, key, False

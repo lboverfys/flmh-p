@@ -16,7 +16,7 @@ from langgraph.graph import START
 from flmh_agent.application.workflow import build_workflow, selected_query_region, upgrade_slot_checkpoint
 from flmh_agent.config import Settings
 from flmh_agent.domain.content import RULE_VERSION, ContentBusinessError, approved_draft_digest, matches_text_task
-from flmh_agent.domain.market import choose_market_product
+from flmh_agent.domain.market import choose_market_product, complete_choice
 from flmh_agent.domain.models import AgentInput, AgentState, ConfirmationInput, MediaHandoff, RevisionInput
 from flmh_agent.domain.media_production import (
     MEDIA_TERMINAL_STATUSES, MediaProductionRequest, explicit_media_options, matches_media_run, media_status,
@@ -133,10 +133,11 @@ class AgentApplication:
             choice = choose_market_product(saved["market_decision"], supplied["product_id"], supplied["region"], ref.query_id)
             prior = saved.get("market_choices", {}).get(ref.query_id)
             if prior and prior.get("productId") == choice["productId"]:
-                choice = prior
-                if saved.get("slot_values", {}).get("product_id") == supplied["product_id"]:
-                    choice = {**choice, "appliedLimit": saved["slot_values"].get("product_max_price"),
-                              "appliedCurrency": saved["slot_values"].get("product_currency")}
+                if not complete_choice(prior):
+                    raise RunConflictError("原商品选择缺少可核对的依据，请刷新后重新选择。")
+                choice = {**prior, "appliedLimit": choice["query"].get("max_price"),
+                          "appliedCurrency": choice["query"].get("currency"),
+                          "requiredMetrics": list(dict.fromkeys([*prior["requiredMetrics"], *choice["requiredMetrics"]]))}
             state.update(candidate_source=ref.model_dump(), market_choice=choice,
                          market_choices={ref.query_id: choice}, market_decision=saved["market_decision"])
         await self.session_directory.reserve(current_identity().user_id, run_id,
@@ -454,7 +455,7 @@ class AgentApplication:
                 candidate_source = {}
             if user_request != values["user_request"]:
                 # A new creative request may retain the selected product but never bypass its evidence.
-                choices = {choice["query"]["query_id"]: choice} if choice else {}
+                choices = {choice["query"]["query_id"]: choice} if choice and complete_choice(choice) else {}
             if "product" in updates and current_slots.get("product_id") and "product_id" not in updates:
                 raise ValueError("更换搜索词时请清空原商品编号，或同时选择新编号")
             if (updates.get("product_id") and updates["product_id"] != current_slots.get("product_id")
@@ -1171,9 +1172,12 @@ def _checkpoint_gap(run_id: str, snapshot: Any) -> str | None:
     ):
         return "product_currency"
     if pending.intersection({"create_quote", "request_confirmation"}) and (
-        state.get("candidate_source") or state.get("market_choice")
-    ) and not state.get("market_choices"):
-        return "product_id"
+        state.get("candidate_source") or state.get("market_choice") or state.get("market_choices")
+    ):
+        choice = state.get("market_choice") or {}
+        if (not complete_choice(choice) or choice["productId"] != product["id"] or choice["region"] != product.get("region")
+                or state.get("market_choices", {}).get(choice["query"]["query_id"]) != choice):
+            return "product_id"
     if plan.get("budget_max") is None or plan.get("budget_max") != slots.get("budget_max"):
         return "budget_max"
     if pending.intersection({"create_quote", "request_confirmation"}) and brief.get("rule_version") != RULE_VERSION:
