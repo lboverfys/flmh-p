@@ -1,6 +1,7 @@
 import unittest
 
 from flmh_agent.domain.planning import RuleBasedPlanner
+from flmh_agent.domain.routing import AdaptivePlanner
 from flmh_agent.domain.slots import update_slots
 from flmh_agent.domain.models import AgentPlan, ProductQuery
 
@@ -15,6 +16,19 @@ class PlanningTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.assertRaises(ValueError):
                 AgentPlan(**base, queries=queries)
+    async def test_creator_data_is_not_a_creator_count(self):
+        slots = {"product_id": "cam-01", "region": "TH"}
+        for planner in (RuleBasedPlanner(), AdaptivePlanner(RuleBasedPlanner(), None)):
+            with self.subTest(planner=type(planner).__name__):
+                data = await planner.plan("查看所选商品近30天趋势和关联达人数据", slots)
+                self.assertEqual({"product_trend", "product_creators"},
+                                 {q.tool_kind for q in data.queries if q.tool_kind != "product_search"})
+                self.assertIsNone(data.product_history_id)
+                for noun in ("关联达人数", "关联达人数量"):
+                    counts = await planner.plan("查看所选商品的" + noun, slots)
+                    self.assertEqual("cam-01", counts.product_history_id)
+                    self.assertEqual([], counts.queries)
+
     async def test_local_planner_parses_product_content_budget_and_region(self):
         plan = await RuleBasedPlanner().plan(
             "请帮我在美国查露营灯并写口播脚本，预算不超过 30", {}

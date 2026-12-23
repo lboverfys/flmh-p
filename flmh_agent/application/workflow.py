@@ -23,7 +23,7 @@ from flmh_agent.domain.media_production import MediaOptions, MediaProductionRequ
 from flmh_agent.domain.models import AgentPlan, AgentState, ContentBrief, ProductQuery, ReadDecision
 from flmh_agent.domain.routing import execution_route, needs_candidates, next_read
 from flmh_agent.domain.planning import (
-    CREATOR_COUNT_TERMS, PlanningClarification, conflicting_fields, creative_requirements, explicit_product_id,
+    PlanningClarification, conflicting_fields, creative_requirements, creator_count_requested, explicit_product_id,
     language_directives, money_fields, requested_window,
 )
 from flmh_agent.domain.regions import request_regions
@@ -204,7 +204,7 @@ def build_workflow(
         for name in ("product_history", "product_detail", "product_daily"):
             if previous_plan.get(name + "_id") != getattr(plan, name + "_id"):
                 invalidated.add(name)
-        if _creator_count_request(previous_request) != _creator_count_request(state["user_request"]):
+        if creator_count_requested(previous_request) != creator_count_requested(state["user_request"]):
             invalidated.add("product_history")
         slot_input = {**slots, "query_prices": local_prices} if local_prices else slots
         result = {
@@ -364,7 +364,7 @@ def build_workflow(
 
     async def read_product_history(state: AgentState, budget: ReadBudget) -> dict[str, Any]:
         product = state["plan"]["product_history_id"]
-        counts = _creator_count_request(state["user_request"])
+        counts = creator_count_requested(state["user_request"])
         versions = await budget.run(tools.product_versions, kind="metadata")
         if type(versions.get("catalog")) is not int or versions["catalog"] < 0:
             raise ReadFailure("TOOL_RESPONSE_INVALID:versions")
@@ -1566,10 +1566,6 @@ async def _layered_search(queries: list[dict[str, Any]], tools: ProductContentPo
 
 def _fingerprint(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-
-def _creator_count_request(text: str) -> bool:
-    return any(term in text for term in CREATOR_COUNT_TERMS)
 
 
 def _bind_plan_slots(plan: AgentPlan, explicit: dict[str, Any], *, currency: str | None,

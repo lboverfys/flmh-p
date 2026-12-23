@@ -20,7 +20,6 @@ _CREATION = re.compile(
     + "|" + _CONTENT + r"(?=$|[\s，,。；;！？!?、]|介绍|要求|时长|提示词|配音|字幕|带货|推广|创作|制作|生成|生产|用|为|版)"
 )
 BI_TERMS = ("销量", "销售额", "gmv", "增长", "排名", "top", "趋势", "机会分", "风险分", "排行榜", "类目统计", "数据分析")
-CREATOR_COUNT_TERMS = ("关联达人数", "关联达人数量")
 CREATOR_QUERY_TERMS = ("带货达人", "关联达人", "达人列表", "推荐达人", "达人")
 TREND_QUERY_TERMS = ("走势", "趋势图")
 _WINDOW = re.compile(r"(?<![\d年月/.-])(?:最近|过去|近|last|past)?\s*(\d+)\s*(?:天|日(?!期)|days?\b)"
@@ -30,7 +29,7 @@ RAG_INTENT_TERMS = (
     "知识库", "检索资料", "运营规范", "达人建联话术", "建联话术", "封号", "违禁词",
     "合规", "冷启动", "起号", "直播话术", "选品sop", "申诉", "佣金策略", "运营手册",
 )
-HISTORY_TERMS = ("历史", "趋势", "快照", "history", "trend", *CREATOR_COUNT_TERMS)
+HISTORY_TERMS = ("历史", "趋势", "快照", "history", "trend")
 DETAIL_TERMS = ("详情", "detail")
 DAILY_TERMS = ("日统计", "日报", "每日统计", "日评分", "daily")
 _LANGUAGE_ALIASES = (
@@ -94,6 +93,11 @@ def requested_window(text: str) -> int | None:
     return windows.pop()
 
 
+def creator_count_requested(text: str) -> bool:
+    # “关联达人数据”请求达人资料，“关联达人数”和“关联达人数量”才是计数。
+    return re.search(r"关联达人数(?!据)", text) is not None
+
+
 def wants_trend(text: str) -> bool:
     text = unquoted(text)
     return (any(term in text for term in TREND_QUERY_TERMS)
@@ -137,7 +141,7 @@ class RuleBasedPlanner:
         explicit_kb = "知识库" in text or "检索资料" in text
         wants_trend_dag = wants_trend(filters)
         wants_creators_dag = (any(term in intent for term in CREATOR_QUERY_TERMS)
-                              and not any(term in intent for term in (*CREATOR_COUNT_TERMS, "达人覆盖")))
+                              and not creator_count_requested(intent) and "达人覆盖" not in intent)
         compound_rag_and_search = has_rag_intent and not explicit_kb and (wants_trend_dag or wants_creators_dag or (bool(markets) and any(k in text for k in ("查", "找", "选品"))))
         if knowledge_query and not wants_content and not compound_rag_and_search:
             return AgentPlan(summary="本地规则规划；检索已配置知识库并保留来源。", queries=[], create_content=False,
@@ -231,6 +235,8 @@ class RuleBasedPlanner:
 
 
 def find_history_product_id(text: str, slots: Mapping[str, object]) -> str | None:
+    if creator_count_requested(text):
+        return explicit_product_id(text, slots)
     return _find_product_id(text, slots, HISTORY_TERMS)
 
 

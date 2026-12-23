@@ -7,7 +7,7 @@ from typing import Any, Protocol
 
 from .models import AgentPlan, ProductQuery, ReadDecision
 from .planning import (
-    CREATOR_COUNT_TERMS, CREATOR_QUERY_TERMS, DAILY_TERMS, HISTORY_TERMS,
+    CREATOR_QUERY_TERMS, DAILY_TERMS, HISTORY_TERMS, creator_count_requested,
     RAG_INTENT_TERMS, Planner, PlanningClarification, RuleBasedPlanner, content_requested, explicit_product_id, requested_window, wants_trend,
 )
 from .regions import canonical_region, request_regions, unquoted
@@ -39,7 +39,7 @@ class AdaptivePlanner:
         conditional = bool(_CONDITIONAL.search(instructions) or _EMPTY_ALTERNATIVE.search(instructions))
         # A labelled identifier is authoritative. Descriptive words and IDs are never interchangeable.
         if identifier and not conditional and not content and not any(term in text for term in RAG_INTENT_TERMS):
-            if any(term in text.casefold() for term in (*DAILY_TERMS, *CREATOR_COUNT_TERMS)):
+            if creator_count_requested(text) or any(term in text.casefold() for term in DAILY_TERMS):
                 return await self.rules.plan(text, slots)
             creators = any(term in text for term in CREATOR_QUERY_TERMS)
             trend = wants_trend(text)
