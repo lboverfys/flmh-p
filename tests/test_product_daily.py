@@ -22,7 +22,7 @@ from flmh_agent.domain.planning import RuleBasedPlanner
 
 class ProductDailyTests(IdentityTestCase):
     async def test_daily_plan_requires_explicit_product_id_and_cannot_write(self):
-        plan = await RuleBasedPlanner().plan("查看 p-1 的日报", {})
+        plan = await RuleBasedPlanner().plan("查看 商品 ID: p-1 的日报", {})
         self.assertEqual(plan.product_daily_id, "p-1")
         self.assertFalse(plan.create_content)
         self.assertEqual(plan.queries, [])
@@ -59,17 +59,18 @@ class ProductDailyTests(IdentityTestCase):
         adapter._session.call_tool.assert_awaited_once_with("product_daily_statistics", {"product_id": "p-1", "source": "LOCAL_FIXTURE", "limit": 5, "before_date": "2026-11-17"})
 
     async def test_daily_graph_resolves_trusted_source_once_and_revises_only_product(self):
-        detail = AsyncMock(side_effect=lambda product_id: {"product": {"id": product_id, "source": "LOCAL_FIXTURE"}})
-        daily = AsyncMock(return_value={"items": [{"statDate": "2026-11-17", "scoreVersion": "radar-v2-exact-date",
+        detail = AsyncMock(side_effect=lambda product_id: {"product": {"id": product_id, "source": "LOCAL_FIXTURE", "region": "US"}})
+        daily = AsyncMock(return_value={"items": [{"productId": "p-1", "region": "US", "source": "LOCAL_FIXTURE", "statDate": "2026-11-17", "scoreVersion": "radar-v2-exact-date",
                          "dataKind": "LOCAL_FIXTURE", "scores": {"opportunityScore": 20}, "trend": {"growthRate7d": None},
                          "limitations": ["MISSING_7D_BASELINE"]}], "nextBeforeDate": "2026-11-17"})
         @asynccontextmanager
         async def tools():
-            yield SimpleNamespace(get_product_detail=detail, get_product_daily=daily)
+            yield SimpleNamespace(get_product_detail=detail, get_product_daily=daily,
+                                  product_versions=AsyncMock(return_value={"catalog": 1, "ranking": 0}))
         app = AgentApplication(settings=Settings(), planner=RuleBasedPlanner(), checkpointer=InMemorySaver(),
                                tool_session_factory=tools, trace_factory=SimpleNamespace(create=lambda: None),
                                run_coordinator=InMemoryRunCoordinator(), session_directory=InMemorySessionDirectory())
-        result = await app.start("daily", {"user_request": "查看 p-1 的日报"})
+        result = await app.start("daily", {"user_request": "查看 商品 ID: p-1 的日报"})
         self.assertEqual(result["status"], "completed")
         self.assertIn("radar-v2-exact-date", result["summary"])
         self.assertIn("MISSING_7D_BASELINE", result["summary"])
@@ -77,7 +78,7 @@ class ProductDailyTests(IdentityTestCase):
         self.assertIsNone(result["productDaily"]["items"][0]["trend"]["growthRate7d"])
         daily.assert_awaited_once_with("p-1", "LOCAL_FIXTURE", limit=30, before_date=None)
         daily.return_value = {"items": [], "nextBeforeDate": None}
-        changed = await app.revise("daily", {"expected_revision": 0, "slot_updates": {"product": "p-2"}})
+        changed = await app.revise("daily", {"expected_revision": 0, "slot_updates": {"product_id": "p-2"}})
         self.assertIn("product_daily", changed["invalidated"])
         self.assertEqual(changed["productDaily"]["productId"], "p-2")
         self.assertIn("没有已保存日统计", changed["summary"])
@@ -90,6 +91,6 @@ class ProductDailyTests(IdentityTestCase):
                 "content_type": "", "product_daily_id": "p-1"})})
         async with httpx.AsyncClient(base_url="http://model", transport=httpx.MockTransport(handler)) as client:
             planner = ModelGatewayPlanner(ModelGatewayClient(Settings(), client))
-            self.assertEqual((await planner.plan("查看 p-1 的日报", {})).product_daily_id, "p-1")
+            self.assertEqual((await planner.plan("查看 商品 ID: p-1 的日报", {})).product_daily_id, "p-1")
             with self.assertRaisesRegex(ValueError, "explicit request"):
                 await planner.plan("查看露营灯日报", {})

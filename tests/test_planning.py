@@ -59,8 +59,9 @@ class PlanningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((mixed.budget_max, mixed.budget_currency), (30, "USD"))
         shared = await RuleBasedPlanner().plan("查美国和印尼露营灯，限价15元", {})
         self.assertEqual([(q.keyword, q.max_price) for q in shared.queries], [("露营灯", 15)] * 2)
-        narrowed = await RuleBasedPlanner().plan(request, {"region": "ID"})
-        self.assertEqual([(q.keyword, q.max_price) for q in narrowed.queries], [("帐篷", 20)])
+        scoped = await RuleBasedPlanner().plan(request, {"region": "ID"})
+        self.assertEqual([(q.region, q.keyword, q.max_price) for q in scoped.queries],
+                         [("US", "露营灯", 10), ("ID", "帐篷", 20)])
 
     async def test_independent_region_queries_and_bi_intent(self):
         planner = RuleBasedPlanner()
@@ -87,7 +88,7 @@ class PlanningTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue({"quote", "confirmation", "content_task"} <= set(affected))
         _, affected = update_slots(slots, {"product_max_price": None})
         self.assertTrue({"product_results", "selected_product", "quote"} <= set(affected))
-        self.assertNotIn("product_history", affected)
+        self.assertTrue({"product_history", "product_detail", "product_daily"} <= set(affected))
         for field in ("product_max_price", "budget_max"):
             for invalid in (True, -1, "10", float("inf"), float("nan")):
                 with self.subTest(field=field, invalid=invalid), self.assertRaisesRegex(ValueError, field):

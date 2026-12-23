@@ -331,6 +331,10 @@ def build_workflow(
         async def read(state: AgentState) -> dict[str, Any]:
             budget = read_budget(state)
             result = await guarded(name, lambda: operation(state, budget))
+            if result.get("query_failures") and name in {"product_history", "product_detail", "product_daily"}:
+                result[name] = {}
+                result["conclusion_dependencies"] = {k: v for k, v in state.get("conclusion_dependencies", {}).items()
+                                                     if k != name}
             return read_result(result, budget)
         return read
 
@@ -359,7 +363,16 @@ def build_workflow(
 
     async def read_product_history(state: AgentState, budget: ReadBudget) -> dict[str, Any]:
         product = state["plan"]["product_history_id"]
-        fetch = tools.get_creator_observations if _creator_count_request(state["user_request"]) else tools.get_product_history
+        counts = _creator_count_request(state["user_request"])
+        versions = await budget.run(tools.product_versions, kind="metadata")
+        if type(versions.get("catalog")) is not int or versions["catalog"] < 0:
+            raise ReadFailure("TOOL_RESPONSE_INVALID:versions")
+        dependencies = _dependencies(state, "product_history")
+        key = _fingerprint({"historyProductId": product, "creatorCounts": counts, "catalog": versions["catalog"],
+                            "filters": dependencies["product_history"], "selection_rule": SELECTION_RULE})
+        if state.get("product_history") and state.get("binding_cache", {}).get("key") == key:
+            return {"reused_queries": ["product_history"], "conclusion_dependencies": dependencies}
+        fetch = tools.get_creator_observations if counts else tools.get_product_history
         history = dict(await budget.run(lambda: fetch(product)))
         if not isinstance(history.get("product"), Mapping) or history["product"].get("id") != product:
             return missing_product("product_history")
@@ -368,7 +381,7 @@ def build_workflow(
         if not isinstance(history.get("metrics"), list) or any(not isinstance(row, Mapping) for row in history["metrics"]):
             raise ReadFailure("TOOL_RESPONSE_INVALID:history")
         return {"product_history": history, "query_outcomes": {"product_history": "SUCCEEDED" if history["metrics"] else "EMPTY"},
-                "conclusion_dependencies": _dependencies(state, "product_history")}
+                "binding_cache": {"key": key}, "conclusion_dependencies": dependencies}
 
     async def read_product_detail(state: AgentState, budget: ReadBudget) -> dict[str, Any]:
         product_id = state["plan"]["product_detail_id"]

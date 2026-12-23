@@ -79,11 +79,11 @@ class ProductHistoryTests(IdentityTestCase):
     async def test_explicit_history_id_and_product_slot_choose_history_plan(self):
         planner = RuleBasedPlanner()
         cases = (
-            ("查询 camping-lamp-001 的历史趋势", {}, "camping-lamp-001"),
+            ("查询商品 ID: camping-lamp-001 的历史趋势", {}, "camping-lamp-001"),
             ("查看商品 ID: 123456 的历史", {}, "123456"),
-            ("查看这个商品的趋势", {"product": "fm-0123abc"}, "fm-0123abc"),
-            ("查看这个商品的趋势", {"product": "  p-1  "}, "p-1"),
-            ("查看 camping-lamp-001 的历史", {"product": "camping-lamp-002"}, "camping-lamp-002"),
+            ("查看这个商品的趋势", {"product_id": "fm-0123abc"}, "fm-0123abc"),
+            ("查看这个商品的趋势", {"product_id": "p-1"}, "p-1"),
+            ("查看 camping-lamp-001 的历史", {"product_id": "camping-lamp-002"}, "camping-lamp-002"),
         )
         for request, slots, expected in cases:
             with self.subTest(request=request, slots=slots):
@@ -136,7 +136,7 @@ class ProductHistoryTests(IdentityTestCase):
 
         async with httpx.AsyncClient(base_url="http://model", transport=httpx.MockTransport(handler)) as client:
             planner = ModelGatewayPlanner(ModelGatewayClient(Settings(), client))
-            plan = await planner.plan("查询 p-1 的历史", {})
+            plan = await planner.plan("查询 商品 ID: p-1 的历史", {})
             self.assertEqual(plan.product_history_id, "p-1")
             with self.assertRaisesRegex(ValueError, "explicit request"):
                 await planner.plan("查询露营灯历史", {})
@@ -145,7 +145,7 @@ class ProductHistoryTests(IdentityTestCase):
     def application(self, history):
         @asynccontextmanager
         async def tools():
-            yield SimpleNamespace(get_product_history=history)
+            yield SimpleNamespace(get_product_history=history, product_versions=AsyncMock(return_value={"catalog": 3}))
         return AgentApplication(settings=Settings(), planner=RuleBasedPlanner(), checkpointer=InMemorySaver(),
                                 tool_session_factory=tools, trace_factory=SimpleNamespace(create=lambda: None),
                                 run_coordinator=InMemoryRunCoordinator(), session_directory=InMemorySessionDirectory())
@@ -153,7 +153,7 @@ class ProductHistoryTests(IdentityTestCase):
     async def test_workflow_returns_sourced_snapshots_without_inventing_daily_values(self):
         history = AsyncMock(side_effect=history_response)
         application = self.application(history)
-        result = await application.start("history-run", {"user_request": "查 p-1 的历史趋势"})
+        result = await application.start("history-run", {"user_request": "查 商品 ID: p-1 的历史趋势"})
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["productHistory"], history_response("p-1"))
         self.assertIn("采集时间：2026-11-17T00:00:00Z", result["summary"])
@@ -177,11 +177,11 @@ class ProductHistoryTests(IdentityTestCase):
         response["nextBeforeVersion"] = None
         history = AsyncMock(return_value=response)
         application = self.application(history)
-        result = await application.start("history-observed-change", {"user_request": "查 p-1 的历史趋势"})
+        result = await application.start("history-observed-change", {"user_request": "查 商品 ID: p-1 的历史趋势"})
         self.assertIn("实际间隔 6.00 小时", result["summary"])
         self.assertIn("sales7d：20.0 → 24.0，变化 4.0（20.00%）", result["summary"])
         self.assertIn("不外推日增长率", result["summary"])
-        self.assertIn("逐快照未保存币种，不计算金额变化", result["summary"])
+        self.assertIn("缺失币种保持未知，不计算金额变化", result["summary"])
         self.assertNotIn("salesAmount7d：100", result["summary"])
         self.assertIn("fixture:first", result["summary"])
         self.assertIn("fixture:second", result["summary"])
@@ -198,7 +198,7 @@ class ProductHistoryTests(IdentityTestCase):
                      "source": "LOCAL_FIXTURE", "sourceRef": "fixture:first"},
                 ]
                 application = self.application(AsyncMock(return_value=response))
-                result = await application.start("history-source", {"user_request": "查 p-1 的历史趋势"})
+                result = await application.start("history-source", {"user_request": "查 商品 ID: p-1 的历史趋势"})
                 self.assertIn(message, result["summary"])
                 self.assertNotIn("sales7d：20.0 → 24.0", result["summary"])
                 self.assertEqual(result["productHistory"], response)
@@ -206,43 +206,72 @@ class ProductHistoryTests(IdentityTestCase):
     async def test_product_revision_invalidates_history_and_switching_plan_clears_it(self):
         history = AsyncMock(side_effect=history_response)
         application = self.application(history)
-        first = await application.start("history-revise", {"user_request": "查 p-1 的历史趋势"})
-        revised = await application.revise("history-revise", {"expected_revision": 0, "slot_updates": {"product": "p-2"}})
+        first = await application.start("history-revise", {"user_request": "查 商品 ID: p-1 的历史趋势"})
+        revised = await application.revise("history-revise", {"expected_revision": 0, "slot_updates": {"product_id": "p-2"}})
         self.assertEqual(revised["productHistory"]["product"]["id"], "p-2")
         self.assertIn("product_history", revised["invalidated"])
-        self.assertGreater(revised["slotVersions"]["product"], first["slotVersions"]["product"])
-        self.assertEqual(revised["conclusionDependencies"]["product_history"], {"product": revised["slotVersions"]["product"]})
+        self.assertGreater(revised["slotVersions"]["product_id"], first["slotVersions"]["product_id"])
+        self.assertEqual(revised["conclusionDependencies"]["product_history"], {name: revised["slotVersions"][name]
+                         for name in ("product", "product_id", "region", "product_max_price", "product_currency")})
         changed = await application.revise("history-revise", {"expected_revision": 1, "user_request": "从知识库查询说明"})
         self.assertEqual(changed["productHistory"], {})
         self.assertEqual(history.await_count, 2)
 
-    async def test_money_revisions_keep_independent_history_until_the_read_operation_changes(self):
+    async def test_budget_reuses_history_but_new_price_requires_qualification_and_operation_change_refetches(self):
         history = AsyncMock(side_effect=history_response)
         observations = AsyncMock(return_value={**history_response("p-1"), "scope": "PRODUCT_RELATED_AUTHOR_COUNTS"})
         application = self.application(history)
 
         @asynccontextmanager
         async def tools():
-            yield SimpleNamespace(get_product_history=history, get_creator_observations=observations)
+            yield SimpleNamespace(get_product_history=history, get_creator_observations=observations,
+                                  product_versions=AsyncMock(return_value={"catalog": 3}))
 
         application.tool_session_factory = tools
-        first = await application.start("money-history", {"user_request": "查询 p-1 的历史"})
-        for revision, patch in enumerate(({"budget_max": 10}, {"product_max_price": 20})):
-            current = await application.revise("money-history", {"expected_revision": revision, "slot_updates": patch})
-            self.assertEqual(first["productHistory"], current["productHistory"])
-            self.assertEqual(first["conclusionDependencies"]["product_history"], current["conclusionDependencies"]["product_history"])
-            self.assertNotIn("product_history", current["invalidated"])
+        first = await application.start("money-history", {"user_request": "查询 商品 ID: p-1 的历史"})
+        current = await application.revise("money-history", {"expected_revision": 0, "slot_updates": {"budget_max": 10}})
+        self.assertEqual(first["productHistory"], current["productHistory"])
+        self.assertEqual(first["conclusionDependencies"]["product_history"], current["conclusionDependencies"]["product_history"])
+        self.assertNotIn("product_history", current["invalidated"])
         history.assert_awaited_once_with("p-1", limit=30, before_version=None)
-        switched = await application.revise("money-history", {"expected_revision": 2, "user_request": "查询 p-1 的关联达人数"})
+        self.assertEqual(current["reusedQueries"], ["product_history"])
+        priced = await application.revise("money-history", {"expected_revision": 1, "slot_updates": {"product_max_price": 20}})
+        self.assertEqual(priced["status"], "needs_input")
+        self.assertEqual(priced["productHistory"], {})
+        self.assertIn("product_history", priced["invalidated"])
+        switched = await application.revise("money-history", {"expected_revision": 2,
+                                             "slot_updates": {"product_max_price": None},
+                                             "user_request": "查询 商品 ID: p-1 的关联达人数"})
         self.assertIn("product_history", switched["invalidated"])
         self.assertEqual(switched["productHistory"]["scope"], "PRODUCT_RELATED_AUTHOR_COUNTS")
         observations.assert_awaited_once_with("p-1")
+
+    async def test_history_refreshes_on_catalog_change_and_does_not_return_stale_data_on_failure(self):
+        versions = AsyncMock(side_effect=[{"catalog": 3}, {"catalog": 4}, RuntimeError("unavailable")])
+        latest = history_response("p-1")
+        latest["metrics"][0]["metricVersion"] = 3
+        history = AsyncMock(side_effect=[history_response("p-1"), latest])
+        application = self.application(history)
+
+        @asynccontextmanager
+        async def tools():
+            yield SimpleNamespace(get_product_history=history, product_versions=versions)
+
+        application.tool_session_factory = tools
+        await application.start("late-history", {"user_request": "查询商品 ID: p-1 的历史"})
+        current = await application.revise("late-history", {"expected_revision": 0, "slot_updates": {"budget_max": 10}})
+        self.assertEqual(current["productHistory"], latest)
+        self.assertEqual(current["reusedQueries"], [])
+        failed = await application.revise("late-history", {"expected_revision": 1, "slot_updates": {"budget_max": 11}})
+        self.assertEqual(failed["status"], "retryable")
+        self.assertEqual(failed["productHistory"], {})
+        self.assertEqual(history.await_count, 2)
 
     async def test_history_accepts_full_product_identifier_length_without_relaxing_keyword_limit(self):
         identifier = "p-" + "1" * 94
         history = AsyncMock(side_effect=history_response)
         application = self.application(history)
-        result = await application.start("long-id", {"user_request": f"查 {identifier} 的历史"})
+        result = await application.start("long-id", {"user_request": f"查 商品 ID: {identifier} 的历史"})
         self.assertEqual(result["productHistory"]["product"]["id"], identifier)
         with self.assertRaises(ValueError):
             ProductQuery(region="US", keyword=identifier)
@@ -250,8 +279,9 @@ class ProductHistoryTests(IdentityTestCase):
     async def test_failed_history_step_retries_without_replanning(self):
         history = AsyncMock(side_effect=[RuntimeError("history unavailable"), history_response("p-1")])
         application = self.application(history)
-        with self.assertRaisesRegex(RuntimeError, "history unavailable"):
-            await application.start("history-retry", {"user_request": "查 p-1 历史"})
+        failure = await application.start("history-retry", {"user_request": "查 商品 ID: p-1 历史"})
+        self.assertEqual(failure["status"], "retryable")
+        self.assertNotIn("history unavailable", repr(failure))
         retry = await application.retry("history-retry")
         self.assertEqual(retry["status"], "completed")
         self.assertEqual(retry["productHistory"], history_response("p-1"))
@@ -280,7 +310,9 @@ class ProductHistoryTests(IdentityTestCase):
         one = [{"metricVersion": 1, "capturedAt": "2026-11-17T00:00:00Z", "sales7d": 10}]
         self.assertEqual(compare_product_snapshots(one)["status"], "INSUFFICIENT_SNAPSHOTS")
         same_time = [dict(one[0]), {**one[0], "metricVersion": 2, "sales7d": 20}]
-        self.assertEqual(compare_product_snapshots(same_time)["status"], "NO_ELAPSED_INTERVAL")
+        self.assertEqual(compare_product_snapshots(same_time)["status"], "AMBIGUOUS_ORDER")
+        versioned = [{**row, "sourceVersion": row["metricVersion"]} for row in same_time]
+        self.assertEqual(compare_product_snapshots(versioned)["status"], "NO_ELAPSED_INTERVAL")
         invalid_time = [dict(one[0]), {**one[0], "metricVersion": 2, "capturedAt": "unknown"}]
         self.assertEqual(compare_product_snapshots(invalid_time)["status"], "INVALID_TIMESTAMP")
         zero_baseline = compare_product_snapshots([
