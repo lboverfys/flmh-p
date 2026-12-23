@@ -1285,8 +1285,10 @@ def _catalog_arguments(query: dict[str, Any], completed: Mapping[str, dict[str, 
         products = _extract_products(completed[source_query])
         if not products:
             raise ValueError("CATEGORY_BINDING_SOURCE_EMPTY")
-        if any(not isinstance(product.get("category"), str) or not product["category"].strip() for product in products):
+        if any(product.get("category") is None for product in products):
             raise ValueError("CATEGORY_BINDING_CATEGORY_MISSING")
+        if any(not isinstance(product["category"], str) or not product["category"].strip() for product in products):
+            raise ValueError("CATEGORY_BINDING_CATEGORY_INVALID")
         categories = {product["category"] for product in products}
         if len(categories) != 1:
             raise ValueError("CATEGORY_BINDING_AMBIGUOUS")
