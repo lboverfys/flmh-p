@@ -68,6 +68,7 @@ class AdapterTests(IdentityTestCase):
         self.assertEqual(requests[0].url.path, "/api/v1/models/completions")
         body = json.loads(requests[0].content)
         self.assertEqual(body["purpose"], "agent_plan")
+        self.assertEqual(body["maxTokens"], 8192)
         self.assertEqual(body["responseFormat"], "json_object")
         system_prompt = body["messages"][0]["content"]
         self.assertIn("product_search 与 product_ranking 必须提供两位大写 region", system_prompt)

@@ -26,7 +26,7 @@
    & $py -B -m flmh_agent.evaluate_agent --case bound-category --provider $provider --model $model --output $report
    ```
 
-4. 要跑全部样本，使用新的结果文件。只跑其中一组时可加 `--suite planning` 或 `--suite memory`。可重复传 `--case` 选择多个样本。思考类模型可通过 `--max-tokens`（默认 `2048`，范围 `128–16384`，两臂同口径生效）放宽单次输出上限。
+4. 要跑全部样本，使用新的结果文件。只跑其中一组时可加 `--suite planning` 或 `--suite memory`。可重复传 `--case` 选择多个样本。单次输出上限默认为 `8192` Token。可通过 `--max-tokens` 为两组统一指定上限，例如 `--max-tokens 2048`。评测工具接受 `128–16384`，项目 Java 网关最高接受 `8192`。
 
    ```powershell
    $report = Join-Path $dir ("all-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.jsonl')

@@ -337,6 +337,7 @@ class AgentEvaluationTests(unittest.IsolatedAsyncioTestCase):
         replies = iter([reply(plan([query])), reply(final), reply({"query": query}), reply(final, usage=None)])
 
         def handler(request):
+            self.assertEqual(json.loads(request.content)["maxTokens"], 8192)
             self.assertEqual(request.headers["Authorization"], "Bearer unit-user-token")
             self.assertEqual(request.headers["X-Service-Key"], "unit-service-key")
             return httpx.Response(200, json=next(replies))
@@ -384,14 +385,14 @@ class AgentEvaluationTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
             "AGENT_EVAL_BEARER_TOKEN": "unit-user-token", "MODEL_GATEWAY_API_KEY": "unit-service-key",
             "MODEL_GATEWAY_URL": "http://evaluation.test"}, clear=True), patch.object(httpx, "AsyncClient", client):
-            path = Path(tmp) / "run-8192.jsonl"
+            path = Path(tmp) / "run-4096.jsonl"
             args = argparse.Namespace(data_dir=DATA_DIR, suite="planning", case=[task.id], output=path,
                                       model="unit-model", provider="unit", history_unit="message",
-                                      history_chars=HISTORY_CHARS, max_tokens=8192)
+                                      history_chars=HISTORY_CHARS, max_tokens=4096)
             self.assertEqual(await evaluate(args), 0)
             records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(records[0]["max_tokens"], 8192)
-            self.assertEqual(seen_max_tokens, [8192, 8192, 8192, 8192])
+            self.assertEqual(records[0]["max_tokens"], 4096)
+            self.assertEqual(seen_max_tokens, [4096, 4096, 4096, 4096])
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, json=reply({}))),
                                      base_url="http://evaluation.test") as http_client:

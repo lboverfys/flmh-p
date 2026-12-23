@@ -80,6 +80,7 @@ class SettingsTests(unittest.TestCase):
             "BI_DATABASE_URI": "mysql://reader:secret@127.0.0.1:3306/flmh_product",
         })
         self.assertEqual(settings.agent_default_region, "ID")
+        self.assertEqual(settings.agent_planner_max_tokens, 1500)
         self.assertEqual(settings.agent_default_language, "id-ID")
         self.assertEqual(settings.rag_top_k, 8)
         self.assertFalse(settings.rag_local_corpus_fallback)

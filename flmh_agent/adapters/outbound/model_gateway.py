@@ -27,14 +27,14 @@ class ModelGatewayClient:
         purpose: str,
         messages: Sequence[Mapping[str, str]],
         temperature: float = 0.0,
-        max_tokens: int = 2048,
+        max_tokens: int | None = None,
         response_format: str = "json_object",
     ) -> dict[str, Any]:
         payload = {
             "purpose": purpose,
             "messages": [dict(message) for message in messages],
             "temperature": temperature,
-            "maxTokens": max_tokens,
+            "maxTokens": self.settings.agent_planner_max_tokens if max_tokens is None else max_tokens,
             "responseFormat": response_format,
         }
         headers = {"Authorization": current_identity().authorization, "X-Client-Id": "flmh-agent"}

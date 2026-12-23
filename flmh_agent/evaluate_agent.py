@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from flmh_agent.adapters.outbound.model_gateway import ModelGatewayClient, ModelGatewayPlanner
 from flmh_agent.application.workflow import _layered_search
-from flmh_agent.config import Settings
+from flmh_agent.config import DEFAULT_PLANNER_MAX_TOKENS, Settings
 from flmh_agent.domain.models import ProductQuery, AgentPlan
 from flmh_agent.domain.slots import update_slots
 
@@ -26,7 +26,7 @@ DATA_DIR = Path(__file__).resolve().parents[1] / "examples" / "agent-evaluation"
 ENDPOINT = "/api/v1/models/completions"
 REMOTE_MODEL_SOURCES = frozenset({"OPENAI_RESPONSES", "OPENAI_COMPATIBLE", "ANTHROPIC_MESSAGES"})
 PURPOSE = "agent_plan"
-MAX_TOKENS = 2048
+MAX_TOKENS = DEFAULT_PLANNER_MAX_TOKENS
 TOOL_LIMIT = 4  # AgentPlan 的查询上限，两种策略共用。
 HISTORY_SIZE = 12
 HISTORY_CHARS = 2400
@@ -703,7 +703,7 @@ def main() -> int:
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
     parser.add_argument("--history-unit", choices=("message", "turn"), default="message")
     parser.add_argument("--history-chars", type=int, default=HISTORY_CHARS, help="保留最近历史的字符数")
-    parser.add_argument("--max-tokens", type=int, default=MAX_TOKENS, help="两侧共用的单次模型最大输出 token 数（默认 2048，范围 128-16384）")
+    parser.add_argument("--max-tokens", type=int, default=MAX_TOKENS, help="两侧共用的单次模型最大输出 token 数（默认 %(default)s，范围 128-16384）")
     args = parser.parse_args()
     if args.history_chars < 1:
         parser.error("--history-chars 必须为正整数")

@@ -6,6 +6,8 @@ from typing import Any, Literal, Mapping
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 
+DEFAULT_PLANNER_MAX_TOKENS = 8192
+
 SETTING_NAMES = {
     "environment": "APP_ENV", "agent_host": "AGENT_HTTP_HOST", "agent_port": "AGENT_HTTP_PORT",
     "agent_api_key": "AGENT_API_KEY",
@@ -63,7 +65,7 @@ class Settings(BaseModel):
     agent_default_language: str = Field(default="en-US", pattern=r"^[a-z]{2,3}(?:-[A-Z]{2})?$")
     agent_region_language_map_json: str = ""
     agent_planner_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
-    agent_planner_max_tokens: int = Field(default=2048, ge=128, le=16384)
+    agent_planner_max_tokens: int = Field(default=DEFAULT_PLANNER_MAX_TOKENS, ge=128, le=16384)
     agent_max_queries_per_plan: int = Field(default=6, ge=1, le=12)
     planner_backend: Literal["rules", "model_gateway"] = "rules"
     model_gateway_url: str = "http://127.0.0.1:8082"
