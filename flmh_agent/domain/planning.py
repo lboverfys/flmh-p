@@ -674,6 +674,8 @@ def original_query_terms(text: str, slots: Mapping[str, object], queries: list[P
             limit = explicit["product_max_price"]
         if "product_currency" in scope:
             unit = explicit["product_currency"]
+        if limit is not None and not unit and query.currency:
+            raise PlanningClarification("请明确商品单价上限的币种，不能按市场猜测。", "product_currency")
         if (query.max_price is not None and limit is None or query.currency and query.currency != unit):
             raise ValueError("unsupported amount or currency for this market")
         result.append(ProductQuery.model_validate({**query.model_dump(), "keyword": term, "category": local_category,

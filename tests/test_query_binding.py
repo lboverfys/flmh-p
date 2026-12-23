@@ -245,6 +245,36 @@ class QueryBindingTests(IdentityTestCase):
         self.assertEqual(calls[-2]["max_price"], 7)
         self.assertEqual(calls[-1], calls[2])
 
+    async def test_inferred_price_currency_requires_confirmation_before_model_search(self):
+        raw = query_plan(ProductQuery(region="US", keyword="保温杯", max_price=18, currency="USD"))
+        gateway = SimpleNamespace(complete=AsyncMock(return_value={
+            "content": json.dumps(raw.model_dump(exclude={"source"}))}))
+        search = AsyncMock(return_value={"products": []})
+        calls = []
+
+        @asynccontextmanager
+        async def session():
+            yield candidate_tools(calls, search=search)
+
+        app = AgentApplication(
+            settings=Settings(), planner=ModelGatewayPlanner(gateway), checkpointer=InMemorySaver(),
+            tool_session_factory=session, trace_factory=SimpleNamespace(create=lambda: None),
+            run_coordinator=InMemoryRunCoordinator(), session_directory=InMemorySessionDirectory())
+        result = await app.start("unpriced-unit", {"user_request": "查美国「保温杯」，商品单价上限18"})
+        self.assertEqual(result["status"], "needs_input")
+        self.assertEqual(result["requiredSlots"], ["product_currency"])
+        self.assertFalse(result["quote"])
+        search.assert_not_awaited()
+        self.assertEqual(calls, [])
+
+        updated = await app.revise("unpriced-unit", {
+            "expected_revision": 0, "slot_updates": {"product_currency": "USD"}})
+        self.assertEqual(updated["status"], "completed")
+        search.assert_awaited_once()
+        query = search.await_args.args[0]
+        self.assertEqual((query["region"], query["keyword"], query["max_price"], query["currency"]),
+                         ("US", "保温杯", 18, "USD"))
+
     async def test_model_planner_accepts_and_describes_the_narrow_binding_contract(self):
         requests = []
 
