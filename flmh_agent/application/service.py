@@ -1078,6 +1078,7 @@ def _response(run_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
     ]
     return {
         "runId": run_id,
+        "recoveryPending": False,
         "status": ("incomplete" if values.get("read_incomplete")
                    else "needs_configuration" if values.get("configuration_todos") else "retryable" if values.get("query_failures") else "needs_input" if values.get("required_slots") else "awaiting_confirmation" if pending_confirmation
                    else "needs_verification" if values.get("media_status", {}).get("status") == "SUBMISSION_UNKNOWN"

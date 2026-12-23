@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -776,13 +777,17 @@ def build_workflow(
                         "confirmation_request": {}, "confirmed_quote": {}, "confirmation": {}, **stale_facts()}
             if exc.status != 422 or exc.code not in {"BUDGET_EXCEEDED", "BUDGET_CURRENCY_MISMATCH"}:
                 raise
-            amount = exc.code == "BUDGET_EXCEEDED"
-            return {
-                "required_slots": ["budget_max" if amount else "budget_currency"],
-                "error": "创作费超过预算上限，请调整生产预算。" if amount else "预算与创作费币种不一致，请修订预算币种。",
-                "business_code": exc.code, "budget_ok": False, "quote": {}, "idempotency_key": "",
-                "confirmation_request": {}, "confirmation": {}, "confirmed_quote": {},
-            }
+            return budget_refusal(exc.code)
+
+    def budget_refusal(code: str, requested: str | None = None, quoted: str | None = None) -> dict[str, Any]:
+        amount = code == "BUDGET_EXCEEDED"
+        units = f"（{requested} / {quoted}）" if requested and isinstance(quoted, str) and re.fullmatch(r"[A-Z]{3}", quoted) else ""
+        return {
+            "required_slots": ["budget_max" if amount else "budget_currency"],
+            "error": "创作费超过预算上限，请调整生产预算。" if amount else f"预算与创作费币种不一致{units}，请修订预算币种。",
+            "business_code": code, "budget_ok": False, "quote": {}, "idempotency_key": "",
+            "confirmation_request": {}, "confirmation": {}, "confirmed_quote": {},
+        }
 
     async def request_quote(state: AgentState) -> dict[str, Any]:
         product = state["selected_product"]
@@ -855,7 +860,9 @@ def build_workflow(
             closed = await tools.invalidate_quote(scope, quote_id)
             if closed.get("status") != "CANCELLED":
                 raise RuntimeError("unaffordable quote was not closed")
-            raise ContentBusinessError(422, "BUDGET_CURRENCY_MISMATCH" if wrong_unit else "BUDGET_EXCEEDED")
+            if wrong_unit:
+                return budget_refusal("BUDGET_CURRENCY_MISMATCH", budget_currency, quote.get("currency"))
+            return budget_refusal("BUDGET_EXCEEDED")
         prompt = {
             "kind": "budget_confirmation",
             "revision": scope["revision"],

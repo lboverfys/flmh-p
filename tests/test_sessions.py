@@ -14,6 +14,7 @@ from starlette.middleware import Middleware
 from starlette.requests import ClientDisconnect
 from starlette.testclient import TestClient
 
+from content_support import ContentTools, product, selected
 from flmh_agent.adapters.inbound.identity import IdentityMiddleware
 from flmh_agent.adapters.inbound.sessions import _events, session_routes
 from flmh_agent.adapters.outbound.coordination import InMemoryRunCoordinator, open_run_coordinator
@@ -28,7 +29,7 @@ from flmh_agent.domain.sessions import SessionCursor, SessionNotFoundError, Sess
 
 ALICE = UserIdentity("alice-session", "USER", "LOCAL_MOCK", "Bearer alice-session-unit-token")
 BOB = UserIdentity("bob-session", "ADMIN", "LOCAL_MOCK", "Bearer bob-session-unit-token")
-REQUEST = {"user_request": "找美国商品写口播，预算10美元"}
+REQUEST = selected("找美国商品写口播，预算10美元", "session-product")
 
 
 class Verifier:
@@ -52,30 +53,19 @@ class Verifier:
         raise AuthenticationError("missing identity")
 
 
-class Tools:
+class Tools(ContentTools):
     def __init__(self):
-        self.calls = []
+        super().__init__()
         self.status = "QUEUED"
+        self.catalog = {"session-product": product("session-product", "Session fixture")}
 
     async def search_products(self, query):
         self.calls.append("search")
-        return {"products": [{"id": "session-product", "title": "Session fixture", "region": "US"}]}
+        return {"products": list(self.catalog.values())}
 
     async def create_quote(self, request):
         self.calls.append("quote")
-        return {"quoteId": "session-quote", "amount": 1, "currency": "USD"}
-
-    async def confirm_quote(self, quote_id):
-        self.calls.append("confirm")
-        return {"confirmed": True, "quote_id": quote_id}
-
-    async def submit_task(self, request, idempotency_key):
-        self.calls.append("submit")
-        return {"taskId": "session-task", "status": "QUEUED"}
-
-    async def get_task(self, task_id):
-        self.calls.append("get")
-        return {"taskId": task_id, "status": self.status}
+        return self.offer(request, "session-quote", amount=1)
 
 
 def application():
@@ -96,15 +86,16 @@ def application():
 class SessionApplicationTests(unittest.IsolatedAsyncioTestCase):
     async def test_reserves_before_tools_and_directory_contains_no_credentials(self):
         agent, tools = application()
-        original = tools.search_products
+        original = tools.get_product_detail
 
         async def search(query):
             reserved = await agent.session_directory.find(ALICE.user_id, "reserved")
             self.assertEqual(reserved.status, "starting")
             return await original(query)
 
-        tools.search_products = search
+        tools.get_product_detail = AsyncMock(side_effect=search)
         await agent.start("reserved", REQUEST, identity=ALICE)
+        tools.get_product_detail.assert_awaited_once_with("session-product")
         page = await agent.list_sessions(identity=ALICE)
         self.assertEqual(page["sessions"][0]["status"], "awaiting_confirmation")
         self.assertNotIn(ALICE.authorization, repr(agent.session_directory._rows))
@@ -123,7 +114,7 @@ class SessionApplicationTests(unittest.IsolatedAsyncioTestCase):
             lambda: agent.start("deleted", REQUEST, identity=ALICE),
             lambda: agent.get("deleted", identity=ALICE),
             lambda: agent.observe("deleted", identity=ALICE),
-            lambda: agent.confirm("deleted", {"confirmed": True, "quote_id": "session-quote"}, identity=ALICE),
+            lambda: agent.confirm("deleted", {"confirmed": True, "quote_id": "session-quote", "expected_revision": 0}, identity=ALICE),
             lambda: agent.retry("deleted", identity=ALICE),
             lambda: agent.revise("deleted", {"expected_revision": 0, "slot_updates": {"region": "CA"}}, identity=ALICE),
             lambda: agent.advance_media("deleted", identity=ALICE),
@@ -183,7 +174,7 @@ class SessionApplicationTests(unittest.IsolatedAsyncioTestCase):
     async def test_observe_and_session_detail_never_refresh_or_open_tools(self):
         agent, tools = application()
         await agent.start("pending", REQUEST, identity=ALICE)
-        await agent.confirm("pending", {"confirmed": True, "quote_id": "session-quote"}, identity=ALICE)
+        await agent.confirm("pending", {"confirmed": True, "quote_id": "session-quote", "expected_revision": 0}, identity=ALICE)
         original = (await agent.get_session("pending", identity=ALICE))["session"]
         calls = list(tools.calls)
         tools.status = "SUCCEEDED"
@@ -226,7 +217,7 @@ class SessionApplicationTests(unittest.IsolatedAsyncioTestCase):
         get_task = tools.get_task
         tools.get_task = AsyncMock(side_effect=RuntimeError("status unavailable"))
         with self.assertRaisesRegex(RuntimeError, "status unavailable"):
-            await agent.confirm("failed-read", {"confirmed": True, "quote_id": "session-quote"}, identity=ALICE)
+            await agent.confirm("failed-read", {"confirmed": True, "quote_id": "session-quote", "expected_revision": 0}, identity=ALICE)
         self.assertEqual((await agent.list_sessions(identity=ALICE))["sessions"][0]["status"], "retryable")
         tools.get_task = get_task
         await agent.retry("failed-read", identity=ALICE)
@@ -246,8 +237,13 @@ class SessionApplicationTests(unittest.IsolatedAsyncioTestCase):
 
         tools.submit_task = delayed_submit
         version = (await agent.get_session("serial", identity=ALICE))["session"]["version"]
-        running = asyncio.create_task(agent.confirm("serial", {"confirmed": True, "quote_id": "session-quote"}, identity=ALICE))
-        await entered.wait()
+        running = asyncio.create_task(agent.confirm("serial", {"confirmed": True, "quote_id": "session-quote", "expected_revision": 0}, identity=ALICE))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+        except TimeoutError:
+            release.set()
+            await running
+            raise
         deleting = asyncio.create_task(agent.delete_session("serial", version, identity=ALICE))
         await asyncio.sleep(0)
         self.assertFalse(deleting.done())
@@ -311,7 +307,7 @@ class SessionHttpTests(unittest.TestCase):
             self.assertEqual(client.get("/v1/agent/runs/http", headers=headers).status_code, 404)
             self.assertEqual(client.post("/v1/agent/runs", json={"run_id": "http", **REQUEST}, headers=headers).status_code, 404)
             self.assertEqual(client.get("/v1/agent/runs/http/events", headers=headers).status_code, 404)
-            self.assertEqual(tools.calls, ["search", "quote"])
+            self.assertEqual(tools.calls, ["detail", "quote"])
             for query in ["limit=51", "limit=0", "unknown=1"]:
                 self.assertEqual(client.get("/v1/agent/sessions?" + query, headers=headers).status_code, 422)
             self.assertEqual(client.get("/v1/agent/sessions?limit=1&limit=2", headers=headers).status_code, 400)

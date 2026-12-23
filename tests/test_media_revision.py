@@ -8,6 +8,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import ValidationError
 
 from identity_support import IdentityTestCase
+from content_support import ContentTools, candidate_batch, digest, media_input, product, selected
 from flmh_agent.adapters.outbound.coordination import InMemoryRunCoordinator
 from flmh_agent.adapters.outbound.model_gateway import ModelGatewayPlanner
 from flmh_agent.adapters.outbound.sessions import InMemorySessionDirectory
@@ -17,27 +18,27 @@ from flmh_agent.domain.identity import UserIdentity, current_identity
 from flmh_agent.domain.planning import RuleBasedPlanner
 
 
-def server_input(request):
-    return {remote: request[local] for local, remote in (
-        ("product_id", "productId"), ("image_prompt", "imagePrompt"), ("video_prompt", "videoPrompt"),
-        ("aspect_ratio", "aspectRatio"), ("duration_seconds", "durationSeconds"))}
-
-
-class RevisionTools:
+class RevisionTools(ContentTools):
     def __init__(self):
-        self.calls = []
+        super().__init__()
+        self.catalog = {"cup-1": product("cup-1", "杯子"), "bag-1": product("bag-1", "背包"),
+                        "cup-gb": product("cup-gb", "杯子", "GB", currency="GBP"),
+                        "bag-gb": product("bag-gb", "背包", "GB", currency="GBP")}
         self.quotes = {}
         self.runs = {}
         self.keys = {}
         self.drop_revision_response = False
 
-    async def search_products(self, query):
-        self.calls.append(("search", dict(query)))
-        backpack = query.get("keyword") == "背包"
-        product_id = "bag-1" if backpack else "cup-1"
-        return {"products": [{"id": product_id, "title": "背包" if backpack else "杯子",
-                              "region": query["region"], "source": "LOCAL_FIXTURE",
-                              "sourceRef": f"fixture:{product_id}:{query['region']}"}]}
+    async def get_product_detail(self, product_id):
+        self.calls.append(("detail", product_id))
+        return {"product": self.catalog.get(product_id)}
+
+    async def product_candidates(self, filters, days):
+        self.calls.append(("candidates", filters))
+        groups = [[item for item in self.catalog.values()
+                   if item["region"] == query["region"] and query["term"] in item["title"]]
+                  for query in filters]
+        return candidate_batch(groups, days)
 
     async def create_media_quote(self, request):
         self.calls.append(("quote", dict(request)))
@@ -46,30 +47,30 @@ class RevisionTools:
         origin_id = request.get("origin_run_id")
         if origin_id:
             origin = self.runs[origin_id]
-            unchanged = all(server_input(request)[name] == origin["input"][name]
-                            for name in ("productId", "imagePrompt", "aspectRatio"))
+            unchanged = all(media_input(request)[name] == origin["input"][name]
+                            for name in ("productId", "imagePrompt", "aspectRatio", "targetLanguage"))
             if unchanged and origin["nodes"][0]["status"] in {"MOCKED", "SUCCEEDED"}:
                 reused = ["image"]
         quote = {"quoteId": quote_id, "amount": 0, "currency": "USD", "executionMode": "MOCK_ONLY",
-                 "originRunId": origin_id, "reusedNodes": reused, "input": server_input(request)}
+                 "originRunId": origin_id, "reusedNodes": reused, "input": media_input(request)}
+        quote = self.offer(request, **{key: value for key, value in quote.items() if key != "quoteId"},
+                           quote_id=quote_id, inputFingerprint=digest(quote["input"]))
         self.quotes[quote_id] = {"quote": quote, "request": dict(request), "confirmed": False}
         return copy.deepcopy(quote)
 
-    async def confirm_quote(self, quote_id):
+    async def confirm_quote(self, quote_id, *, scope):
         self.calls.append(("confirm", quote_id))
         self.quotes[quote_id]["confirmed"] = True
-        return {"quoteId": quote_id, "confirmed": True}
+        return self.confirmed(quote_id, scope)
 
     def _start(self, quote_id, key):
         assert self.quotes[quote_id]["confirmed"]
         if key in self.keys:
             return copy.deepcopy(self.runs[self.keys[key]])
         run_id = f"media-{len(self.runs) + 1}"
-        run = {"runId": run_id, "status": "QUEUED", "executionMode": "MOCK_ONLY", "artifacts": [],
-               "input": self.quotes[quote_id]["quote"]["input"],
-               "nodes": [{"nodeKey": "image", "status": "PENDING", "outputUrl": None},
-                         {"nodeKey": "video", "status": "PENDING", "outputUrl": None}],
-               "owner": current_identity().user_id}
+        nodes = [{"nodeKey": name, "status": "PENDING", "outputUrl": None} for name in ("image", "video")]
+        self.consume(quote_id, key, mediaRunId=run_id)
+        run = {**self.media_result(quote_id, run_id, "QUEUED", nodes), "owner": current_identity().user_id}
         self.runs[run_id] = run
         self.keys[key] = run_id
         return copy.deepcopy(run)
@@ -110,8 +111,8 @@ class MediaRevisionTests(IdentityTestCase):
         )
 
     async def started(self, run_id="agent"):
-        quote = await self.application.start(run_id, {"user_request": "找美国杯子制作图片和视频，预算10美元"})
-        return await self.application.confirm(run_id, {"quote_id": quote["quote"]["quoteId"], "confirmed": True})
+        quote = await self.application.start(run_id, selected("找美国杯子制作图片和视频，预算10美元", "cup-1"))
+        return await self.application.confirm(run_id, {"quote_id": quote["quote"]["quoteId"], "confirmed": True, "expected_revision": quote["revision"]})
 
     async def failed(self, run_id="agent"):
         result = await self.started(run_id)
@@ -137,26 +138,32 @@ class MediaRevisionTests(IdentityTestCase):
         self.assertIn("media_request", revised["invalidated"])
         self.assertNotIn("selected_product", revised["invalidated"])
         self.assertNotIn("product_results", revised["invalidated"])
-        self.assertEqual([call[0] for call in self.tools.calls].count("search"), 1)
+        self.assertEqual([call[0] for call in self.tools.calls].count("detail"), 1)
         self.assertEqual(len(self.tools.runs), 1)
         with self.assertRaisesRegex(RunConflictError, "stale"):
-            await self.application.confirm("agent", {"quote_id": "q-1", "confirmed": True})
-        completed = await self.application.confirm("agent", {"quote_id": "q-2", "confirmed": True})
+            await self.application.confirm("agent", {"quote_id": "q-1", "confirmed": True, "expected_revision": 0})
+        completed = await self.application.confirm("agent", {"quote_id": "q-2", "confirmed": True, "expected_revision": 1})
         self.assertEqual(completed["mediaRun"]["runId"], "media-2")
         self.assertEqual([call[0] for call in self.tools.calls].count("submit"), 1)
         self.assertEqual([call[0] for call in self.tools.calls].count("revise"), 1)
-        await self.application.confirm("agent", {"quote_id": "q-2", "confirmed": True})
+        await self.application.confirm("agent", {"quote_id": "q-2", "confirmed": True, "expected_revision": 1})
         self.assertEqual(len(self.tools.runs), 2)
 
     async def test_product_region_image_and_ratio_changes_do_not_reuse_image(self):
         for index, revision in enumerate((
-            {"user_request": "商品改为背包"}, {"user_request": "地区改为英国"},
+            {"user_request": "商品改为背包", "slot_updates": {"product_id": "bag-1"}},
+            {"user_request": "地区改为英国", "slot_updates": {"product_id": "cup-gb"}},
             {"media_updates": {"image_prompt": "白底摄影"}}, {"user_request": "比例改为1:1"},
         )):
             with self.subTest(revision=revision):
                 agent = f"a-{index}"
                 origin = await self.failed(agent)
                 result = await self.application.revise(agent, {"expected_revision": 0, **revision})
+                if index < 2:
+                    self.assertEqual(result["requiredSlots"], ["creative_requirements"])
+                    self.assertEqual(result["quote"], {})
+                    result = await self.application.revise(agent, {"expected_revision": 1,
+                                                                  "creative_requirements": "自然光展示"})
                 self.assertEqual(result["quote"]["reusedNodes"], [])
                 if index < 3:
                     self.assertNotEqual(result["mediaRequest"]["image_prompt"], origin["input"]["imagePrompt"])
@@ -166,26 +173,40 @@ class MediaRevisionTests(IdentityTestCase):
                 if index == 1:
                     self.assertIn("目标地区：GB", result["mediaRequest"]["image_prompt"])
 
+    async def test_language_revision_never_reuses_an_image_from_another_language(self):
+        origin = await self.failed()
+        edited = await self.application.revise("agent", {"expected_revision": 0,
+                                                          "slot_updates": {"target_language": "th-TH"}})
+        self.assertNotEqual(origin["input"]["targetLanguage"], edited["mediaRequest"]["target_language"])
+        self.assertEqual(edited["quote"]["input"]["targetLanguage"], "th-TH")
+        self.assertEqual(edited["quote"]["reusedNodes"], [])
+        self.assertEqual(edited["status"], "awaiting_confirmation")
+        self.assertEqual(len(self.tools.runs), 1)
+
     async def test_product_region_and_video_revision_replace_old_product_facts(self):
         origin = await self.failed()
         result = await self.application.revise("agent", {
             "expected_revision": 0,
-            "slot_updates": {"product": "背包", "region": "GB"},
+            "slot_updates": {"product": "背包", "product_id": "bag-gb", "region": "GB"},
             "media_updates": {"video_prompt": "海边展示"},
         })
+        self.assertEqual(result["requiredSlots"], ["creative_requirements"])
+        self.assertFalse(result["quote"])
+        result = await self.application.revise("agent", {"expected_revision": 1, "creative_requirements": "自然光展示"})
         self.assertEqual(result["status"], "awaiting_confirmation")
         self.assertEqual(result["mediaOriginRun"]["runId"], origin["runId"])
-        self.assertEqual(result["mediaRequest"]["product_id"], "bag-1")
+        self.assertEqual(result["mediaRequest"]["product_id"], "bag-gb")
         self.assertEqual(result["quote"]["reusedNodes"], [])
         for field in ("image_prompt", "video_prompt"):
             with self.subTest(field=field):
                 prompt = result["mediaRequest"][field]
-                self.assertIn("商品ID：bag-1\n商品：背包\n目标地区：GB\n", prompt)
-                self.assertIn("数据来源：LOCAL_FIXTURE\n来源引用：fixture:bag-1:GB\n", prompt)
-                for stale in ("cup-1", "杯子", "目标地区：US", "fixture:cup-1:US", "用户需求："):
+                self.assertIn("商品ID：bag-gb\n商品：背包\n目标地区：GB\n", prompt)
+                self.assertIn("数据来源：LOCAL_FIXTURE\n来源引用：fixture:bag-gb:GB\n", prompt)
+                for stale in ("cup-1", "杯子", "目标地区：US", "fixture:cup-1:US", "找美国"):
                     self.assertNotIn(stale, prompt)
                 self.assertEqual(prompt.count("商品ID："), 1)
                 self.assertEqual(prompt.count("来源引用："), 1)
+        self.assertIn("用户需求：自然光展示", result["mediaRequest"]["image_prompt"])
         self.assertTrue(result["mediaRequest"]["video_prompt"].endswith("\n海边展示"))
         self.assertEqual(len(self.tools.runs), 1)
 
@@ -224,8 +245,8 @@ class MediaRevisionTests(IdentityTestCase):
         self.assertEqual(second["quote"]["reusedNodes"], ["image"])
         self.assertEqual(second["mediaRequest"]["budget_max"], 30)
         with self.assertRaisesRegex(RunConflictError, "stale"):
-            await self.application.confirm("agent", {"quote_id": first["quote"]["quoteId"], "confirmed": True})
-        declined = await self.application.confirm("agent", {"quote_id": second["quote"]["quoteId"], "confirmed": False})
+            await self.application.confirm("agent", {"quote_id": first["quote"]["quoteId"], "expected_revision": first["revision"], "confirmed": True})
+        declined = await self.application.confirm("agent", {"quote_id": second["quote"]["quoteId"], "expected_revision": second["revision"], "confirmed": False})
         self.assertIn("拒绝", declined["summary"])
         self.assertEqual(len(self.tools.runs), 1)
 
@@ -264,17 +285,18 @@ class MediaRevisionTests(IdentityTestCase):
             await self.application.revise("agent", {"expected_revision": 0, "slot_updates": {"budget_max": 20}})
         self.assertEqual(len(self.tools.quotes), 1)
 
-    async def test_lost_revision_response_retries_identical_key_and_cannot_be_edited(self):
+    async def test_lost_revision_response_recovers_by_receipt_without_resubmission_or_edits(self):
         await self.failed()
         await self.application.revise("agent", {"expected_revision": 0, "user_request": "重跑失败视频"})
         self.tools.drop_revision_response = True
         with self.assertRaises(TimeoutError):
-            await self.application.confirm("agent", {"quote_id": "q-2", "confirmed": True})
+            await self.application.confirm("agent", {"quote_id": "q-2", "confirmed": True, "expected_revision": 1})
         with self.assertRaisesRegex(RunConflictError, "cannot be rewritten"):
             await self.application.revise("agent", {"expected_revision": 1, "slot_updates": {"budget_max": 30}})
         recovered = await self.application.retry("agent")
         revisions = [call for call in self.tools.calls if call[0] == "revise"]
-        self.assertEqual(revisions[0], revisions[1])
+        self.assertEqual(revisions, [("revise", "media-1", "q-2", "q-2")])
+        self.assertEqual(self.tools.keys["q-2"], "media-2")
         self.assertEqual(len(self.tools.runs), 2)
         self.assertEqual(recovered["mediaRun"]["runId"], "media-2")
 
@@ -289,7 +311,7 @@ class MediaRevisionTests(IdentityTestCase):
         self.assertEqual(len(self.tools.quotes), 1)
 
     async def test_missing_budget_can_be_supplied_with_media_specification(self):
-        initial = await self.application.start("missing", {"user_request": "美国杯子制作视频；比例1:1"})
+        initial = await self.application.start("missing", selected("美国杯子制作视频；比例1:1", "cup-1"))
         self.assertEqual(initial["status"], "needs_input")
         result = await self.application.revise("missing", {"expected_revision": 0,
             "slot_updates": {"budget_max": 10}, "media_updates": {"duration_seconds": 8, "video_prompt": "近景展示"}})
@@ -311,36 +333,38 @@ class MediaRevisionTests(IdentityTestCase):
         self.assertEqual(result["quote"]["reusedNodes"], ["image"])
 
     async def test_model_media_revision_keeps_query_local_filters_and_rebinds_only_explicit_price(self):
-        raw = {"summary": "两个地区各自筛选", "queries": [{"region": "US", "keyword": "杯子", "max_price": 12},
-               {"region": "GB", "keyword": "背包", "max_price": 20}], "create_content": True,
-               "content_type": "product_media", "budget_max": 10}
+        raw = {"summary": "两个地区各自筛选", "queries": [
+               {"region": "US", "keyword": "杯子", "max_price": 12, "currency": "USD"},
+               {"region": "GB", "keyword": "背包", "max_price": 20, "currency": "GBP"}],
+               "create_content": True, "content_type": "product_media", "budget_max": 10, "budget_currency": "USD"}
         gateway = SimpleNamespace(complete=AsyncMock(return_value={"content": json.dumps(raw)}))
         self.application.planner = ModelGatewayPlanner(gateway)
-        search = self.tools.search_products
-
-        async def available(query):
-            result = await search(query)
-            if query["region"] == "US" and query["max_price"] < 12:
-                result["products"] = []
-            return result
-
-        self.tools.search_products = available
-        first = await self.application.start("two", {"user_request": "美国杯子限价12，英国背包限价20，制作视频，预算10美元"})
-        revised = await self.application.revise("two", {"expected_revision": 0, "slot_updates": {"budget_max": 15}})
+        first = await self.application.start("two", {"user_request": "美国杯子限价12美元，英国背包限价20英镑，制作视频，预算10美元"})
         self.assertIsNone(first["slotValues"]["product_max_price"])
+        self.assertEqual(first["status"], "needs_input")
+        self.assertFalse(first["quote"])
+        revised = await self.application.revise("two", {"expected_revision": 0, "slot_updates": {"budget_max": 15}})
         self.assertEqual(first["plan"]["queries"], revised["plan"]["queries"])
-        self.assertEqual(revised["mediaRequest"]["budget_max"], 15)
+        self.assertEqual(revised["slotValues"]["budget_max"], 15)
         self.assertEqual(revised["reusedQueries"], ["query-1", "query-2"])
         self.assertNotIn("selected_product", revised["invalidated"])
-        changed = await self.application.revise("two", {"expected_revision": 1, "user_request": "商品限价改为12元"})
+        changed = await self.application.revise("two", {"expected_revision": 1, "slot_updates": {
+            "region": "GB", "product_max_price": 12, "product_currency": "GBP"}})
         self.assertEqual(changed["reusedQueries"], ["query-1"])
-        self.assertEqual(changed["mediaRequest"]["budget_max"], 15)
         self.assertEqual(changed["plan"]["budget_currency"], "USD")
-        self.assertEqual([(q["region"], q["keyword"], q["max_price"]) for name, q in self.tools.calls if name == "search"],
-                         [("US", "杯子", 12), ("GB", "背包", 20), ("GB", "背包", 12)])
+        self.assertEqual([[(q["region"], q["term"], q["max_price"], q["currency"]) for q in group]
+                          for name, group in self.tools.calls if name == "candidates"],
+                         [[("US", "杯子", 12, "USD"), ("GB", "背包", 20, "GBP")], [("GB", "背包", 12, "GBP")]])
         tighter = await self.application.revise("two", {"expected_revision": 2, "slot_updates": {"product_max_price": 8}})
-        self.assertEqual(tighter["mediaRequest"]["product_id"], "bag-1")
-        self.assertIn("目标地区：GB", tighter["mediaRequest"]["image_prompt"])
+        self.assertEqual([(q["region"], q["max_price"]) for q in tighter["plan"]["queries"]], [("US", 12), ("GB", 8)])
+        self.assertFalse(tighter["quote"])
+        ready = await self.application.revise("two", {"expected_revision": 3, "slot_updates": {
+            "product_id": "bag-gb", "region": "GB"}, "candidate_query_id": "query-2"})
+        self.assertEqual(ready["status"], "awaiting_confirmation")
+        self.assertNotIn("杯子", ready["mediaRequest"]["image_prompt"])
+        self.assertEqual(ready["mediaRequest"]["product_id"], "bag-gb")
+        self.assertEqual(ready["mediaRequest"]["budget_max"], 15)
+        self.assertIn("目标地区：GB", ready["mediaRequest"]["image_prompt"])
         gateway.complete.assert_awaited_once()
 
     async def test_origin_is_rechecked_for_each_pending_revision(self):
@@ -391,17 +415,18 @@ class MediaRevisionTests(IdentityTestCase):
         self.assertEqual(len(self.tools.runs), 1)
 
     async def test_initial_rule_and_model_plans_use_same_media_specification(self):
-        rule = await self.application.start("rule", {"user_request": "美国杯子制作视频，预算10美元；时长8秒；比例1:1；图片提示词：白底摄影"})
+        rule = await self.application.start("rule", selected("美国杯子制作视频，预算10美元；时长8秒；比例1:1；图片提示词：白底摄影", "cup-1"))
         self.assertEqual(rule["mediaRequest"]["duration_seconds"], 8)
         self.assertEqual(rule["mediaRequest"]["aspect_ratio"], "1:1")
-        self.assertEqual(rule["plan"]["queries"][0]["keyword"], "杯子")
+        self.assertIsNone(rule["plan"]["queries"][0]["keyword"])
+        self.assertEqual(rule["mediaRequest"]["product_id"], "cup-1")
         self.assertIn("白底摄影", rule["mediaRequest"]["image_prompt"])
         raw = {"summary": "模型测试计划", "queries": [{"region": "US", "keyword": "杯子"}],
                "create_content": True, "content_type": "product_media", "budget_max": 10,
                "media_options": {"duration_seconds": 8, "aspect_ratio": "1:1", "image_prompt": "白底摄影"}}
         gateway = SimpleNamespace(complete=AsyncMock(return_value={"content": json.dumps(raw, ensure_ascii=False)}))
         self.application.planner = ModelGatewayPlanner(gateway)
-        model = await self.application.start("model", {"user_request": "美国杯子制作视频，预算10美元；时长8秒；比例1:1；图片提示词：白底摄影"})
+        model = await self.application.start("model", selected("美国杯子制作视频，预算10美元；时长8秒；比例1:1；图片提示词：白底摄影", "cup-1"))
         self.assertEqual(model["plan"]["source"], "MODEL_GATEWAY")
         self.assertEqual(rule["mediaRequest"]["image_prompt"], model["mediaRequest"]["image_prompt"])
         self.assertEqual(rule["mediaRequest"]["duration_seconds"], model["mediaRequest"]["duration_seconds"])

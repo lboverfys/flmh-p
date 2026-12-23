@@ -1,6 +1,7 @@
 import json
 import unittest
 from identity_support import IdentityTestCase, FixtureIdentityVerifier
+from content_support import ContentTools, digest, media_input, product, selected
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -21,17 +22,19 @@ from flmh_agent.domain.media_production import media_status
 from flmh_agent.domain.planning import RuleBasedPlanner
 
 
-class MediaTools:
+class MediaTools(ContentTools):
     def __init__(self):
-        self.calls = []
+        super().__init__()
+        self.catalog["p-1"] = product("p-1", "杯子")
+        self.mode = "MOCK_ONLY"
         self.state = "QUEUED"
         self.quote_request = None
         self.key = None
 
     def run(self):
-        return {"runId": "media-1", "status": self.state, "executionMode": "MOCK_ONLY",
-                "artifacts": [], "nodes": [{"nodeKey": name, "status": "MOCKED" if self.state == "MOCKED" else "PENDING",
-                                           "outputUrl": None} for name in ("image", "video")]}
+        return self.media_result(self.active_quote, "media-1", self.state, [
+            {"nodeKey": name, "status": "MOCKED" if self.state == "MOCKED" else "PENDING", "outputUrl": None}
+            for name in ("image", "video")])
 
     async def search_products(self, query):
         self.calls.append("search")
@@ -40,15 +43,15 @@ class MediaTools:
     async def create_media_quote(self, request):
         self.calls.append("quote")
         self.quote_request = request
-        return {"quoteId": "q-media", "amount": 0, "currency": "USD", "executionMode": "MOCK_ONLY"}
-
-    async def confirm_quote(self, quote_id):
-        self.calls.append("confirm")
-        return {"quoteId": quote_id, "confirmed": True}
+        revision = request["scope"]["revision"]
+        self.active_quote = f"q-media-{revision}" if revision else "q-media"
+        return self.offer(request, self.active_quote, amount=0, executionMode=self.mode,
+                          input=media_input(request), inputFingerprint=digest(media_input(request)))
 
     async def submit_media_run(self, quote_id, idempotency_key):
         self.calls.append("submit")
         self.key = idempotency_key
+        self.consume(quote_id, idempotency_key, mediaRunId="media-1")
         return self.run()
 
     async def advance_media_run(self, run_id):
@@ -79,7 +82,7 @@ class MediaProductionTests(IdentityTestCase):
             run_coordinator=InMemoryRunCoordinator(),
             session_directory=InMemorySessionDirectory(),
         )
-        self.request = {"user_request": "找一款美国杯子，制作商品图片和视频，预算10"}
+        self.request = selected("找一款美国杯子，制作商品图片和视频，预算10")
 
     async def test_media_plan_keeps_script_requests_separate_and_extracts_product(self):
         planner = RuleBasedPlanner()
@@ -92,11 +95,13 @@ class MediaProductionTests(IdentityTestCase):
         self.assertEqual(script.content_type, "product_script")
 
     async def test_video_capacity_wait_stays_processing_without_resubmit_or_reconfirmation(self):
+        self.tools.mode = "REAL_HTTP"
         await self.application.start("capacity", self.request)
-        await self.application.confirm("capacity", {"confirmed": True, "quote_id": "q-media"})
+        await self.application.confirm("capacity", {"confirmed": True, "quote_id": "q-media", "expected_revision": 0})
         queued = {"runId": "media-1", "status": "RUNNING", "executionMode": "REAL_HTTP", "artifacts": [],
                   "nodes": [{"nodeKey": "image", "status": "SUCCEEDED"},
                             {"nodeKey": "video", "status": "QUEUED", "errorCode": "VIDEO_CAPACITY_WAIT", "attempt": 0}]}
+        queued = self.tools.media_result("q-media", "media-1", "RUNNING", queued["nodes"])
         self.tools.run = lambda: queued
         before = list(self.tools.calls)
         result = await self.application.advance_media("capacity")
@@ -123,7 +128,7 @@ class MediaProductionTests(IdentityTestCase):
     async def test_zero_cost_quote_still_interrupts_and_binds_visible_specification(self):
         result = await self.application.start("media", self.request)
         self.assertEqual(result["status"], "awaiting_confirmation")
-        self.assertEqual(self.tools.calls, ["search", "quote"])
+        self.assertEqual(self.tools.calls, ["detail", "quote"])
         self.assertEqual(result["confirmationRequest"]["mediaRequest"]["aspect_ratio"], "9:16")
         self.assertEqual(result["confirmationRequest"]["mediaRequest"]["duration_seconds"], 6)
         self.assertEqual(result["quote"]["amount"], 0)
@@ -134,25 +139,29 @@ class MediaProductionTests(IdentityTestCase):
 
     async def test_decline_and_missing_budget_never_submit(self):
         await self.application.start("declined", self.request)
-        result = await self.application.confirm("declined", {"confirmed": False, "quote_id": "q-media"})
+        result = await self.application.confirm("declined", {"confirmed": False, "quote_id": "q-media", "expected_revision": 0})
         self.assertIn("拒绝", result["summary"])
         self.assertNotIn("submit", self.tools.calls)
         self.tools.calls.clear()
-        missing = await self.application.start("missing", {"user_request": "制作美国杯子视频"})
+        missing = await self.application.start("missing", selected("制作美国杯子视频"))
         self.assertEqual(missing["status"], "needs_input")
-        self.assertEqual(self.tools.calls, ["search"])
+        self.assertEqual(self.tools.calls, ["detail"])
 
     async def test_explicit_currency_mismatch_cannot_be_silently_reinterpreted(self):
-        result = await self.application.start("currency", {"user_request": "美国杯子制作视频，预算10元"})
+        result = await self.application.start("currency", selected("美国杯子制作视频，预算10元"))
         self.assertIn("CNY", result["error"])
         self.assertIn("USD", result["error"])
+        self.assertEqual(result["businessCode"], "BUDGET_CURRENCY_MISMATCH")
+        self.assertEqual(result["requiredSlots"], ["budget_currency"])
+        self.assertEqual(self.tools.offers["q-media"]["status"], "CANCELLED")
+        self.assertEqual(result["quote"], {})
         self.assertFalse(result["confirmationRequest"])
         self.assertNotIn("submit", self.tools.calls)
         self.assertNotIn("confirm", self.tools.calls)
 
     async def test_long_media_brief_returns_revisable_error_without_quote(self):
-        result = await self.application.start("long", {"user_request": "美国杯子制作视频，预算10。" + "要求" * 1100})
-        self.assertIn("超过2000", result["error"])
+        result = await self.application.start("long", selected("美国杯子制作视频，预算10。" + "要求" * 1100))
+        self.assertIn("超过 2000 字符", result["error"])
         self.assertEqual(result["quote"], {})
         self.assertNotIn("quote", self.tools.calls)
         fixed = await self.application.revise("long", {"expected_revision": 0, "user_request": "美国杯子制作视频，预算10"})
@@ -160,10 +169,10 @@ class MediaProductionTests(IdentityTestCase):
 
     async def test_confirm_is_idempotent_get_is_read_only_and_mock_terminal_has_no_assets(self):
         await self.application.start("run", self.request)
-        first = await self.application.confirm("run", {"confirmed": True, "quote_id": "q-media"})
+        first = await self.application.confirm("run", {"confirmed": True, "quote_id": "q-media", "expected_revision": 0})
         self.assertEqual(first["status"], "processing")
         self.assertEqual(self.tools.calls.count("advance"), 0)
-        await self.application.confirm("run", {"confirmed": True, "quote_id": "q-media"})
+        await self.application.confirm("run", {"confirmed": True, "quote_id": "q-media", "expected_revision": 0})
         await self.application.get("run")
         await self.application.retry("run")
         self.assertEqual(self.tools.calls.count("submit"), 1)
@@ -181,7 +190,7 @@ class MediaProductionTests(IdentityTestCase):
 
     async def test_unknown_submission_blocks_advance_and_retry_only_reads(self):
         await self.application.start("run", self.request)
-        await self.application.confirm("run", {"confirmed": True, "quote_id": "q-media"})
+        await self.application.confirm("run", {"confirmed": True, "quote_id": "q-media", "expected_revision": 0})
         self.tools.state = "SUBMISSION_UNKNOWN"
         result = await self.application.get("run")
         self.assertEqual(result["status"], "needs_verification")
@@ -197,7 +206,7 @@ class MediaProductionTests(IdentityTestCase):
 
     async def test_lost_advance_response_recovers_by_read_without_resubmitting(self):
         await self.application.start("lost", self.request)
-        await self.application.confirm("lost", {"confirmed": True, "quote_id": "q-media"})
+        await self.application.confirm("lost", {"confirmed": True, "quote_id": "q-media", "expected_revision": 0})
         async def lost_response(run_id):
             self.tools.calls.append("advance")
             self.tools.state = "SUBMISSION_UNKNOWN"
@@ -216,9 +225,11 @@ class MediaProductionTests(IdentityTestCase):
         original = self.tools.get_media_run
         self.tools.get_media_run = AsyncMock(side_effect=TimeoutError("status unavailable"))
         with self.assertRaises(TimeoutError):
-            await self.application.confirm("lost-get", {"confirmed": True, "quote_id": "q-media"})
+            await self.application.confirm("lost-get", {"confirmed": True, "quote_id": "q-media", "expected_revision": 0})
         self.tools.get_media_run = original
-        recovered = await self.application.get("lost-get")
+        waiting = await self.application.get("lost-get")
+        self.assertEqual(waiting["status"], "retryable")
+        recovered = await self.application.retry("lost-get")
         self.assertEqual(recovered["mediaStatus"]["status"], "QUEUED")
         self.assertEqual(recovered["status"], "processing")
         self.assertEqual(self.tools.calls.count("submit"), 1)
@@ -230,7 +241,12 @@ class MediaProductionTests(IdentityTestCase):
         self.assertIn("media_request", revised["invalidated"])
         self.assertEqual(revised["mediaRequest"]["budget_max"], 12)
         self.assertEqual(first["mediaRun"], {})
-        await self.application.confirm("revision", {"confirmed": True, "quote_id": "q-media"})
+        self.assertNotEqual(first["quote"]["quoteId"], revised["quote"]["quoteId"])
+        with self.assertRaises(RunConflictError):
+            await self.application.confirm("revision", {"confirmed": True, "quote_id": "q-media", "expected_revision": 0})
+        self.assertNotIn("submit", self.tools.calls)
+        await self.application.confirm("revision", {"confirmed": True, "quote_id": revised["quote"]["quoteId"],
+                                                    "expected_revision": 1})
         with self.assertRaisesRegex(RunConflictError, "cannot be rewritten"):
             await self.application.revise("revision", {"expected_revision": 1, "slot_updates": {"budget_max": 13}})
 
@@ -282,12 +298,13 @@ class MediaProductionTests(IdentityTestCase):
         with patch("flmh_agent.adapters.inbound.mcp_tools.JavaGatewayClient.confirm_quote", new_callable=AsyncMock) as confirm:
             confirm.return_value = {"confirmed": True}
             server = create_mcp_server(Settings())
+            scope = {"runId": "run-1", "revision": 0}
             for value in ("true", 1, False):
                 with self.subTest(value=value), self.assertRaises(Exception):
-                    await server.call_tool("content_quote_confirm", {"quote_id": "q", "confirmed": value})
+                    await server.call_tool("content_quote_confirm", {"quote_id": "q", "confirmed": value, "scope": scope})
             confirm.assert_not_awaited()
-            await server.call_tool("content_quote_confirm", {"quote_id": "q", "confirmed": True})
-            confirm.assert_awaited_once_with("q")
+            await server.call_tool("content_quote_confirm", {"quote_id": "q", "confirmed": True, "scope": scope})
+            confirm.assert_awaited_once_with("q", scope=scope)
 
     async def test_media_submit_limits_match_java_before_network(self):
         with patch("flmh_agent.adapters.inbound.mcp_tools.JavaGatewayClient.submit_media_run", new_callable=AsyncMock) as submit:
