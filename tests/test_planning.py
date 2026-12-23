@@ -77,6 +77,14 @@ class PlanningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(q.region, q.keyword, q.max_price) for q in scoped.queries],
                          [("US", "露营灯", 10), ("ID", "帐篷", 20)])
 
+    async def test_catalog_search_keeps_product_words_separate_from_the_market(self):
+        for request, market, term in (("请帮我检索印尼目录的「户外灯」, 只查商品", "ID", "户外灯"),
+                                      ("检索 UK 目录的“目录架”", "GB", "目录架"),
+                                      ("查越南目录架", "VN", "目录架")):
+            with self.subTest(request=request):
+                plan = await RuleBasedPlanner().plan(request, {})
+                self.assertEqual([(q.region, q.keyword) for q in plan.queries], [(market, term)])
+
     async def test_market_before_selection_verb_keeps_the_quoted_name_and_price_limit(self):
         slots = {"region": "TH", "product_max_price": 25, "product_currency": "THB"}
         for text, expected in (("泰国选品“Travel Camera C1”", "Travel Camera C1"),
