@@ -36,7 +36,7 @@ TOOL_PROTOCOL = (
     "可用只读查询为 product_search 和 product_ranking。均用商品查询 JSON 表示。"
     "目录查询用 region 及可选 keyword、category、max_price。关键词按标题子串匹配，类目按原值匹配。"
     "榜单查询用 region、ranking_limit。region 为两位大写国家代码。每个结果的 products 按工具顺序排列，"
-    "商品有 id、title、region、category、price。要求同类时取指定上游结果第一件的 category，不猜类目。"
+    "商品有 id、title、region、category、price。要求同类时使用指定上游结果中唯一确定的 category，空结果或类目不唯一时不得猜测。"
     "每个市场按工具返回顺序列出全部命中 ID，空结果也保留市场。"
 )
 ANSWER_FORMAT = '最终答案为 {"answer":{"两位市场代码":["商品ID"]}}，所有 ID 均须来自相应查询。'
@@ -223,7 +223,11 @@ def lookup(catalog: Sequence[Product], tool: str, args: dict) -> dict:
         if product is None:
             raise EvalError("unknown product binding")
         field, limit = ("points", args["days"]) if tool == "product_trend" else ("creators", args["limit"])
-        return {"productId": product.id, field: getattr(product, field)[:limit]}
+        result = {"productId": product.id, "product": product.model_dump(exclude={"points", "creators"}),
+                  field: getattr(product, field)[:limit]}
+        if tool == "product_trend":
+            result["days"] = limit
+        return result
     matches = [p for p in catalog if p.region == args["region"]]
     if tool == "product_ranking":
         matches = matches[:args["limit"]]
@@ -396,7 +400,11 @@ async def run_planning(task: Task, arm: str, gateway: MeasuredGateway, tools: Fi
         answer_format = '最终答案为 {"answer":{"节点名":["观测值"]}}。需要语种或知识检索时附 target_language 或 knowledge_query。'
     if arm == "planner":
         gateway.phase = "plan"
-        plan = await ModelGatewayPlanner(gateway).plan(task.request + "\n\n" + protocol, {})
+        # Score the fixed planner's own proposal against local fixtures, without candidate-side query repair.
+        proposed = await ModelGatewayPlanner(gateway).request_plan(task.request, {}, protocol=protocol)
+        plan = AgentPlan(**proposed.model_dump(), source="MODEL_GATEWAY")
+        if plan.create_content != (plan.content_type in {"product_script", "product_media"}):
+            raise EvalError("计划中的创作标志和内容类型不一致")
         if not plan.queries or len(plan.queries) > limit or plan.analysis_question or (not extended and (plan.create_content or plan.knowledge_query)):
             raise EvalError("计划必须满足本题集的商品查询路径和节点数限制")
         results = await tools.execute(plan.queries)

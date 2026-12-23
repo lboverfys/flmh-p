@@ -5,6 +5,7 @@ import sys
 import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -27,6 +28,8 @@ from flmh_agent.domain.planning import RuleBasedPlanner
 from flmh_agent.domain.slots import invalidated_conclusions
 from flmh_agent.application.workflow import selected_query_region, upgrade_slot_checkpoint
 from identity_support import FixtureIdentityVerifier, IdentityTestCase
+from content_support import ContentTools, candidate_batch, digest, media_input, product, selected
+from flmh_agent.domain.content import RULE_VERSION
 
 
 class _TraceFactory:
@@ -34,57 +37,53 @@ class _TraceFactory:
         return None
 
 
-class _FakeTools:
+class _FakeTools(ContentTools):
     def __init__(self) -> None:
-        self.search_calls: list[dict] = []
-        self.trend_calls: list[tuple[str, int]] = []
-        self.creator_calls: list[tuple[str, int]] = []
-        self.quote_calls: list[dict] = []
-        self.media_quote_calls: list[dict] = []
-        self.submit_calls: list[dict] = []
+        super().__init__()
+        self.catalog = {key: product(key, "旅行保温杯", price=19.9) for key in ("prod-us-1", "us-cup")}
+        self.search_calls = []
+        self.trend_calls = []
+        self.creator_calls = []
+        self.quote_calls = []
+        self.media_quote_calls = []
+        self.script = "已生成的带货脚本"
 
-    async def search_products(self, query):
-        self.search_calls.append(dict(query))
-        return {
-            "source": "LOCAL_FIXTURE",
-            "products": [
-                {
-                    "id": f"prod-{query['region'].lower()}-1",
-                    "title": f"{query.get('keyword') or '旅行杯'}",
-                    "region": query["region"],
-                    "price": 19.9,
-                    "currency": "USD",
-                    "source": "LOCAL_FIXTURE",
-                    "sourceRef": "fixture:1",
-                }
-            ],
-        }
+    async def get_product_detail(self, product_id):
+        self.search_calls.append(product_id)
+        return await super().get_product_detail(product_id)
 
-    async def get_product_trend(self, product_id: str, *, days: int = 30):
+    async def product_candidates(self, filters, days):
+        self.search_calls.append(filters)
+        return candidate_batch([[self.catalog["prod-us-1"]] for _ in filters], days)
+
+    async def get_product_trend(self, product_id, *, days=30):
         self.trend_calls.append((product_id, days))
-        return {"productId": product_id, "days": days, "points": [{"date": "2026-11-20", "sales7d": 120}]}
+        return {"productId": product_id, "product": self.catalog[product_id], "days": days,
+                "points": [{"date": "2026-11-20", "sales7d": 120}]}
 
-    async def get_product_creators(self, product_id: str, *, limit: int = 20):
+    async def get_product_creators(self, product_id, *, limit=20):
         self.creator_calls.append((product_id, limit))
-        return {"productId": product_id, "creators": [{"creatorId": "cr-1", "handle": "@outdoor_pro"}]}
+        return {"productId": product_id, "product": self.catalog[product_id],
+                "creators": [{"creatorId": "cr-1", "handle": "@outdoor_pro"}]}
 
     async def create_quote(self, request):
         self.quote_calls.append(dict(request))
-        return {"quoteId": f"q-{len(self.quote_calls)}", "totalAmount": 5.0, "currency": "USD"}
+        return await super().create_quote(request)
 
-    async def confirm_quote(self, quote_id: str):
-        return {"quoteId": quote_id, "status": "CONFIRMED", "confirmed": True}
-
-    async def submit_task(self, request, idempotency_key: str):
-        self.submit_calls.append(dict(request))
-        return {"taskId": f"t-{len(self.submit_calls)}", "status": "QUEUED"}
-
-    async def get_task(self, task_id: str):
-        return {"taskId": task_id, "status": "SUCCEEDED", "generatedContent": "已生成的带货脚本"}
+    async def get_task(self, task_id):
+        task = await super().get_task(task_id)
+        if task["status"] == "SUCCEEDED":
+            quote = self.offers[task["quoteId"]]
+            review = {"status": "PASSED", "ruleVersion": RULE_VERSION, "attempt": task["attempt"],
+                      "findings": [], "draftDigest": hashlib.sha256(self.script.encode()).hexdigest(),
+                      "evidenceVersion": quote["snapshot"]["reference"]["evidenceVersion"]}
+            task.update(submissionStatus="ACCEPTED", generatedContent=self.script, claimReview=review)
+        return task
 
     async def create_media_quote(self, request):
         self.media_quote_calls.append(dict(request))
-        return {"quoteId": f"mq-{len(self.media_quote_calls)}", "totalAmount": 6.0, "currency": "USD"}
+        return self.offer(request, f"mq-{len(self.media_quote_calls)}", amount=6, executionMode="MOCK_ONLY",
+                          input=media_input(request), inputFingerprint=digest(media_input(request)))
 
 
 class Stage4AlignmentTests(IdentityTestCase):
@@ -109,7 +108,7 @@ class Stage4AlignmentTests(IdentityTestCase):
     async def test_target_language_slot_invalidation_and_parallel_trend_creator_dag(self):
         first = await self.app.start(
             "dag-lang-1",
-            {"user_request": "查美国旅行保温杯并分析近30天走势和带货达人，写一份英文口播脚本，预算25"},
+            selected("查美国旅行保温杯并分析近30天走势和带货达人，写一份英文口播脚本，预算25", "prod-us-1"),
         )
         self.assertEqual(first["status"], "awaiting_confirmation")
         self.assertEqual(first["targetLanguage"], "en-US")
@@ -134,7 +133,7 @@ class Stage4AlignmentTests(IdentityTestCase):
         self.assertEqual(self.tools.quote_calls[1]["target_language"], "id-ID")
 
     async def test_four_slot_checkpoint_upgrades_cleanly_to_five_slots(self):
-        first = await self.app.start("legacy-4slot", {"user_request": "查美国保温杯写英文口播，预算15"})
+        first = await self.app.start("legacy-4slot", selected("查美国保温杯写英文口播，预算15", "prod-us-1"))
         graph = self.app._graph(self.tools)
         config = self.app._config("legacy-4slot")
         old_slots = {k: v for k, v in first["slotValues"].items() if k != "target_language"}
@@ -150,18 +149,20 @@ class Stage4AlignmentTests(IdentityTestCase):
         self.assertEqual(upgraded["slotValues"]["target_language"], "en-US")
 
     async def test_script_run_handoffs_cleanly_to_new_media_production_run(self):
-        script_run = await self.app.start("script-done", {"user_request": "查美国保温杯写英文口播，预算20"})
+        script_run = await self.app.start("script-done", selected("查美国保温杯写英文口播，预算20", "prod-us-1"))
         final_text = "异步终稿标记" + "旅行杯" * 110
-        self.tools.get_task = AsyncMock(side_effect=[{"taskId": "t-1", "status": "RUNNING"},
-                                                   {"taskId": "t-1", "status": "SUCCEEDED", "generatedContent": final_text}])
-        await self.app.confirm("script-done", {"quote_id": script_run["quote"]["quoteId"], "confirmed": True})
-
+        self.tools.script = final_text
+        self.tools.status = "SUBMITTING"
+        await self.app.confirm("script-done", {"quote_id": script_run["quote"]["quoteId"], "confirmed": True,
+                                              "expected_revision": 0})
         with self.assertRaises(RunConflictError):
             await self.app.handoff_media("script-done", {"new_run_id": "too-early"})
         self.assertIsNone(await self.app.observe("too-early"))
         self.assertEqual(self.tools.media_quote_calls, [])
-        await self.app.get("script-done")
-        for bad in ({"budget_max": 0}, {"duration_seconds": 0}):
+        self.tools.status = "SUCCEEDED"
+        completed = await self.app.get("script-done")
+        self.assertTrue(completed["handoffAllowed"])
+        for bad in ({"budget_max": -1}, {"duration_seconds": 0}):
             with self.assertRaises(ValueError):
                 await self.app.handoff_media("script-done", bad)
         handed = await self.app.handoff_media(
@@ -179,6 +180,17 @@ class Stage4AlignmentTests(IdentityTestCase):
         self.assertEqual(handed["plan"]["content_type"], "product_media")
         self.assertEqual(len(self.tools.media_quote_calls), 1)
         self.assertEqual(self.tools.media_quote_calls[0]["duration_seconds"], 8)
+        self.assertEqual(self.tools.media_quote_calls[0]["target_language"], "en-US")
+        replay = await self.app.handoff_media("script-done", {
+            "aspect_ratio": "9:16", "duration_seconds": 8, "budget_max": 30, "new_run_id": "media-from-script"})
+        self.assertEqual(replay["quote"], handed["quote"])
+        self.assertEqual(len(self.tools.media_quote_calls), 1)
+        zero = await self.app.handoff_media("script-done", {"budget_max": 0, "new_run_id": "media-zero-budget"})
+        self.assertEqual(self.tools.media_quote_calls[-1]["budget_max"], 0)
+        self.assertEqual(zero["status"], "needs_input")
+        self.assertEqual(zero["businessCode"], "BUDGET_EXCEEDED")
+        self.assertFalse(zero["quote"])
+        self.assertFalse(zero["mediaRun"])
 
     def test_mysql_text2sql_validation_and_runner(self):
         sql = validate_readonly_sql(
@@ -367,10 +379,11 @@ class Stage4AlignmentTests(IdentityTestCase):
             summary="目录与运营证据", queries=[ProductQuery(region="US", keyword="旅行杯")],
             knowledge_query="美区退件", create_content=True, content_type="product_script",
             target_language="en-US", budget_max=20, source="RULES"))
-        self.app.knowledge_query = AsyncMock()
-        self.app.knowledge_query.retrieve.return_value = {"chunks": [{"id": "returns-us", "text": "退件证明"}]}
+        self.app.knowledge_query = SimpleNamespace(retrieve=AsyncMock(return_value={
+            "source": "CONFIGURED_HYBRID_RETRIEVAL", "chunks": [{"id": "returns-us", "text": "退件证明",
+            "documentId": "returns", "version": "v1", "sourceRef": "fixture:returns", "kind": "PUBLISHED_PARENT"}]}))
         self.app.settings = self.app.settings.model_copy(update={"rag_corpus_version": "edition-one"})
-        await self.app.start("reuse", {"user_request": "查美国旅行杯并根据退件规则写脚本"})
+        await self.app.start("reuse", selected("查美国旅行杯并根据退件规则写脚本", "prod-us-1"))
         for revision, change, counts in [(0, {"budget_max": 25}, (1, 1)),
                                          (1, {"target_language": "id-ID"}, (1, 2)),
                                          (2, {"budget_max": 30}, (1, 3))]:
@@ -407,14 +420,15 @@ class Stage4AlignmentTests(IdentityTestCase):
 
     async def test_invalid_source_and_legacy_zero_never_create_a_handoff(self):
         run_id = "handoff-boundaries"
-        quoted = await self.app.start(run_id, {"user_request": "查美国保温杯写英文口播，预算20"})
-        await self.app.confirm(run_id, {"quote_id": quoted["quote"]["quoteId"], "confirmed": True})
+        quoted = await self.app.start(run_id, selected("查美国保温杯写英文口播，预算20", "prod-us-1"))
+        self.tools.script = "原始正文"
+        await self.app.confirm(run_id, {"quote_id": quoted["quote"]["quoteId"], "confirmed": True, "expected_revision": 0})
         graph, cfg = self.app._graph(self.tools), self.app._config(run_id)
         original = (await graph.aget_state(cfg)).values
-        final = {"taskId": "t-1", "status": "SUCCEEDED", "generatedContent": "原始正文"}
+        final = original["task_status"]
         async def reject(update, error):
             await graph.aupdate_state(cfg, {"content_task": final, "task_status": final, "slot_values": original["slot_values"],
-                                           "plan": original["plan"], **update}, as_node="create_quote")
+                                           "plan": original["plan"], **update}, as_node="summarize")
             with self.assertRaises(error):
                 await self.app.handoff_media(run_id, {"new_run_id": "must-not-exist"})
             self.assertIsNone(await self.app.observe("must-not-exist"))
@@ -422,12 +436,17 @@ class Stage4AlignmentTests(IdentityTestCase):
             await reject({"task_status": {**final, "status": status}}, RunConflictError)
         for invalid in ({"generatedContent": "  "}, {"taskId": "different-task"}):
             await reject({"task_status": {**final, **invalid}}, RunConflictError)
+        await reject({"task_status": {**final, "claimReview": {**final["claimReview"], "status": "BLOCKED"}}},
+                     RunConflictError)
+        await reject({"task_status": {**final, "generatedContent": "核验后被偷换的稿件"}}, RunConflictError)
+        await reject({"slot_values": {**original["slot_values"], "budget_max": 0}}, RunConflictError)
+        await reject({"slot_values": {**original["slot_values"], "duration_seconds": 0}}, ValueError)
         for field in ("budget_max", "duration_seconds"):
-            await reject({"slot_values": {**original["slot_values"], field: 0}}, ValueError)
-            await reject({"slot_values": {}, "plan": {**original["plan"], field: 0}}, ValueError)
+            await reject({"slot_values": {}, "plan": {**original["plan"], field: 0}}, RunConflictError)
         self.assertEqual(self.tools.media_quote_calls, [])
-        await graph.aupdate_state(cfg, {"task_status": {}, "plan": original["plan"], "slot_values": original["slot_values"]}, as_node="create_quote")
-        handed = await self.app.handoff_media(run_id, {"new_run_id": "synchronous-receipt"})
+        await graph.aupdate_state(cfg, {"content_task": final, "task_status": final, "plan": original["plan"],
+                                        "slot_values": original["slot_values"]}, as_node="summarize")
+        handed = await self.app.handoff_media(run_id, {"new_run_id": "verified-receipt"})
         self.assertEqual(handed["sourceContentSha256"], hashlib.sha256("原始正文".encode()).hexdigest())
 
     def test_score_versions_return_rows_from_each_actual_schema(self):

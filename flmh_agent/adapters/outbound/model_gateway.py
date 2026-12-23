@@ -124,7 +124,8 @@ class ModelGatewayPlanner:
         )
         return ReadDecision.model_validate(_json_content(response["content"]))
 
-    async def plan(self, user_request: str, slots: Mapping[str, object]) -> AgentPlan:
+    async def request_plan(self, user_request: str, slots: Mapping[str, object], *, protocol: str = "") -> PlanResponse:
+        """Decode the model's proposal. Only plan() binds and authorizes it for live tools."""
         settings = getattr(self.model_gateway, "settings", None)
         max_queries = min(getattr(settings, "agent_max_queries_per_plan", 6), 6)
         complete_kwargs: dict[str, Any] = {}
@@ -171,7 +172,7 @@ class ModelGatewayPlanner:
                         "只可使用原始请求明确标注或 product_id 槽位明确提供的商品 ID，不得由商品名猜 ID；未给 ID 时保持 BI/商品检索。"
                         "明确商品 ID 的日统计/日报/日评分/daily 请求只填 product_daily_id，queries=[]，create_content=false，"
                         "content_type=''，其他独立查询字段为 null；该接口只读已有来源日统计，不执行重算或补造缺失日期。"
-                    ),
+                    ) + ("\n" + protocol if protocol else ""),
                 },
                 {"role": "user", "content": json.dumps({"request": user_request, "slots": dict(slots)}, ensure_ascii=False)},
             ],
@@ -179,7 +180,11 @@ class ModelGatewayPlanner:
         raw = _json_content(response["content"])
         if isinstance(raw.get("queries"), list) and len(raw["queries"]) > max_queries:
             raise PlanningClarification(f"规划超出 {max_queries} 个查询节点，请缩小范围。")
-        plan = PlanResponse.model_validate(raw)
+        return PlanResponse.model_validate(raw)
+
+    async def plan(self, user_request: str, slots: Mapping[str, object]) -> AgentPlan:
+        settings = getattr(self.model_gateway, "settings", None)
+        plan = await self.request_plan(user_request, slots)
         bound_id = explicit_product_id(user_request, slots)
         if any(query.product_id is not None and query.product_id != bound_id for query in plan.queries):
             raise ValueError("a model may not invent a product identifier")

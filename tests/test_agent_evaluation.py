@@ -164,6 +164,8 @@ class AgentEvaluationTests(unittest.IsolatedAsyncioTestCase):
         serial, _ = await self.play(task, "react", [reply({"query": origin}), reply({"query": ranking}),
                                     reply({"query": {**destination, "category": "LT-07"}}), reply(final)])
         self.assertNotIn("us-a4", requests[0]["messages"][-1]["content"])
+        self.assertEqual(json.loads(requests[0]["messages"][-1]["content"]), {"request": task.request, "slots": {}})
+        self.assertIn("可用只读查询", requests[0]["messages"][0]["content"])
         for row, expected in [(planned, (2, 3, 2, 1)), (serial, (4, 3, 3, 0))]:
             self.assertTrue(row["correct"])
             self.assertEqual(tuple(row["metrics"][k] for k in ("model_calls", "tool_calls", "tool_batches", "parallel_batches")), expected)
