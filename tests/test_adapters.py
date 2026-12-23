@@ -19,9 +19,10 @@ class AdapterTests(IdentityTestCase):
     async def test_java_confirmation_status_is_mapped_to_mcp_contract(self):
         async def handler(request):
             self.assertEqual(request.url.path, "/api/v1/content/quotes/q-1/confirm")
+            self.assertEqual(json.loads(request.content), {"confirmed": True, "scope": {"runId": "run", "revision": 2}})
             return httpx.Response(200, json={"quoteId": "q-1", "status": "CONFIRMED", "amount": 3.99})
         async with httpx.AsyncClient(base_url="http://gateway", transport=httpx.MockTransport(handler)) as client:
-            response = await JavaGatewayClient(Settings(), client).confirm_quote("q-1")
+            response = await JavaGatewayClient(Settings(), client).confirm_quote("q-1", scope={"runId": "run", "revision": 2})
         self.assertTrue(response["confirmed"])
         self.assertEqual(response["status"], "CONFIRMED")
 
@@ -136,7 +137,7 @@ class AdapterTests(IdentityTestCase):
                 return type("Result", (), {"isError": False, "structuredContent": {"ok": True}})()
 
         adapter._session = FakeSession()
-        response = await adapter.confirm_quote("q-1")
+        response = await adapter.confirm_quote("q-1", scope={"runId": "run", "revision": 2})
         self.assertEqual(adapter._session.name, "content_quote_confirm")
-        self.assertEqual(adapter._session.arguments, {"quote_id": "q-1", "confirmed": True})
+        self.assertEqual(adapter._session.arguments, {"quote_id": "q-1", "confirmed": True, "scope": {"runId": "run", "revision": 2}})
         self.assertEqual(response, {"ok": True})

@@ -63,6 +63,14 @@ class PlanningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(q.region, q.keyword, q.max_price) for q in scoped.queries],
                          [("US", "露营灯", 10), ("ID", "帐篷", 20)])
 
+    async def test_english_find_only_strips_the_command_and_preserves_quoted_product_names(self):
+        planner = RuleBasedPlanner()
+        for text, expected in (("Find an LED lamp", "LED lamp"), ('find "Find a Way"', "Find a Way"),
+                               ("find the cam-01", "cam-01"), ("Findaway", "Findaway")):
+            with self.subTest(text=text):
+                plan = await planner.plan(text, {})
+                self.assertEqual(plan.queries[0].keyword, expected)
+
     async def test_independent_region_queries_and_bi_intent(self):
         planner = RuleBasedPlanner()
         products = await planner.plan("比较印尼和美国蓝牙耳机", {})

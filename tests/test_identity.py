@@ -12,6 +12,7 @@ from starlette.testclient import TestClient
 from flmh_agent.adapters.inbound.mcp_tools import create_mcp_server
 from flmh_agent.adapters.outbound.coordination import InMemoryRunCoordinator
 from flmh_agent.adapters.outbound.sessions import InMemorySessionDirectory
+from content_support import ContentTools, selected
 from flmh_agent.adapters.outbound.identity import JavaIdentityVerifier
 from flmh_agent.adapters.outbound.java_gateway import JavaGatewayClient
 from flmh_agent.adapters.outbound.model_gateway import ModelGatewayClient
@@ -39,29 +40,23 @@ class TwoUserVerifier:
         return user
 
 
-class UserTools:
-    def __init__(self):
-        self.calls = []
-
-    async def search_products(self, query):
+class UserTools(ContentTools):
+    async def get_product_detail(self, product_id):
         user = current_identity()
         await asyncio.sleep(0)
-        self.calls.append(("search", user.user_id))
-        return {"products": [{"id": "product-" + user.user_id, "title": user.user_id, "region": "US"}]}
+        self.calls.append(("detail", user.user_id))
+        return {"product": self.catalog[product_id]}
 
     async def create_quote(self, request):
-        return {"quoteId": "quote-" + current_identity().user_id, "amount": 1, "currency": "USD"}
+        return self.offer(request, "quote-" + current_identity().user_id, amount=1)
 
-    async def confirm_quote(self, quote_id):
+    async def confirm_quote(self, quote_id, *, scope):
         self.calls.append(("confirm", current_identity().user_id))
-        return {"quote_id": quote_id, "confirmed": True}
+        return self.confirmed(quote_id, scope)
 
     async def submit_task(self, request, idempotency_key):
         self.calls.append(("submit", current_identity().user_id))
-        return {"taskId": "task-" + current_identity().user_id, "status": "QUEUED"}
-
-    async def get_task(self, task_id):
-        return {"taskId": task_id, "status": "SUCCEEDED"}
+        return await super().submit_task(request, idempotency_key)
 
 
 def application():
@@ -139,16 +134,16 @@ class OwnershipTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_same_run_id_is_isolated_and_replay_remains_idempotent_for_each_owner(self):
         app, tools = application()
-        request = {"user_request": "找美国商品写口播，预算10美元"}
+        request = selected("找美国商品写口播，预算10美元")
         alice, bob = await asyncio.gather(app.start("shared", request, identity=ALICE), app.start("shared", request, identity=BOB))
         self.assertEqual(alice["confirmationRequest"]["quoteId"], "quote-alice")
         self.assertEqual(bob["confirmationRequest"]["quoteId"], "quote-bob")
         self.assertEqual(await app.start("shared", request, identity=ALICE), alice)
         self.assertEqual(await app.get("shared", identity=BOB), bob)
-        self.assertCountEqual(tools.calls, [("search", "alice"), ("search", "bob")])
+        self.assertCountEqual(tools.calls, [("detail", "alice"), ("detail", "bob")])
         with self.assertRaises(RunConflictError):
-            await app.confirm("shared", {"quote_id": "quote-alice", "confirmed": True}, identity=BOB)
-        await app.confirm("shared", {"quote_id": "quote-alice", "confirmed": True}, identity=ALICE)
+            await app.confirm("shared", {"quote_id": "quote-alice", "confirmed": True, "expected_revision": 0}, identity=BOB)
+        await app.confirm("shared", {"quote_id": "quote-alice", "confirmed": True, "expected_revision": 0}, identity=ALICE)
         self.assertEqual((await app.get("shared", identity=BOB))["status"], "awaiting_confirmation")
         self.assertIn(("submit", "alice"), tools.calls)
         self.assertNotIn(("submit", "bob"), tools.calls)
@@ -213,7 +208,7 @@ class IdentityHttpTests(unittest.TestCase):
         app, _ = application()
         with TestClient(create_app(Settings(agent_api_key="service-secret"), identity_verifier=verifier)) as client:
             client.app.state.agent = app
-            request = {"run_id": "owned", "user_request": "找美国商品写口播，预算10美元"}
+            request = {"run_id": "owned", **selected("找美国商品写口播，预算10美元")}
             alice = {"Authorization": ALICE.authorization, "X-Agent-Key": "service-secret"}
             bob = {"Authorization": BOB.authorization, "X-Agent-Key": "service-secret"}
             self.assertEqual(client.post("/v1/agent/runs", json=request, headers=alice).status_code, 202)
@@ -230,7 +225,7 @@ class IdentityHttpTests(unittest.TestCase):
             self.assertEqual(client.get("/v1/agent/runs/owned", headers=duplicate).status_code, 401)
             verifier.disabled.add("alice")
             self.assertEqual(client.get("/v1/agent/runs/owned", headers=alice).status_code, 401)
-            self.assertEqual(client.post("/v1/agent/runs/owned/confirmation", json={"quote_id": "quote-alice", "confirmed": True}, headers=alice).status_code, 401)
+            self.assertEqual(client.post("/v1/agent/runs/owned/confirmation", json={"quote_id": "quote-alice", "confirmed": True, "expected_revision": 0}, headers=alice).status_code, 401)
 
     def test_mcp_http_context_is_verified_forwarded_and_not_overridden_by_arguments(self):
         verifier = TwoUserVerifier()

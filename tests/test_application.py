@@ -1,5 +1,6 @@
 import unittest
 from identity_support import IdentityTestCase
+from content_support import ContentTools, candidate_batch, product, selected
 import asyncio
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
@@ -13,29 +14,16 @@ from flmh_agent.config import Settings
 from flmh_agent.domain.planning import RuleBasedPlanner
 
 
-class FakeTools:
-    def __init__(self):
-        self.calls = []
+class FakeTools(ContentTools):
+    async def product_candidates(self, filters, days):
+        self.calls.append("candidates")
+        groups = [[product(f"lamp-{item['region']}", item["term"], item["region"],
+                           currency=item.get("currency") or "USD")] for item in filters]
+        return candidate_batch(groups, days)
 
     async def search_products(self, query):
         self.calls.append("search")
-        return {"products": [{"id": "p-1", "title": "Fixture product", "region": "ID"}]}
-
-    async def create_quote(self, request):
-        self.calls.append("quote")
-        return {"quoteId": "q-1", "amount": 5, "currency": "IDR"}
-
-    async def confirm_quote(self, quote_id):
-        self.calls.append("confirm")
-        return {"confirmed": True, "quote_id": "q-1"}
-
-    async def submit_task(self, request, idempotency_key):
-        self.calls.append("submit")
-        return {"taskId": "t-1", "status": "SUBMITTED"}
-
-    async def get_task(self, task_id):
-        self.calls.append("get")
-        return {"taskId": task_id, "status": "SUCCEEDED"}
+        return {"products": [product("p-1", "Fixture product", query["region"])]}
 
 
 class ApplicationTests(IdentityTestCase):
@@ -69,21 +57,17 @@ class ApplicationTests(IdentityTestCase):
             await self.application.start("run-1", {"user_request": "查询印尼耳机"})
 
     async def test_missing_budget_is_explicit_and_never_requests_a_quote(self):
-        result = await self.application.start("budget-missing", {"user_request": "给我露营灯写口播"})
+        result = await self.application.start("budget-missing", selected("给我露营灯写口播"))
         self.assertEqual(result["status"], "needs_input")
         self.assertEqual(result["requiredSlots"], ["budget_max"])
-        self.assertEqual(self.tools.calls, ["search"])
+        self.assertEqual(self.tools.calls, ["detail"])
 
     async def test_read_refreshes_pending_task_without_resubmission(self):
-        status = "QUEUED"
-        async def get_task(task_id):
-            self.tools.calls.append("get")
-            return {"taskId": task_id, "status": status}
-        self.tools.get_task = get_task
-        await self.application.start("pending", {"user_request": "给我露营灯写口播，预算 50"})
-        first = await self.application.confirm("pending", {"confirmed": True, "quote_id": "q-1"})
+        self.tools.status = "QUEUED"
+        await self.application.start("pending", selected("给我露营灯写口播，预算 50"))
+        first = await self.application.confirm("pending", {"confirmed": True, "quote_id": "q-1", "expected_revision": 0})
         self.assertEqual(first["status"], "processing")
-        status = "SUCCEEDED"
+        self.tools.status = "SUCCEEDED"
         result = await self.application.get("pending")
         self.assertEqual(result["taskStatus"]["status"], "SUCCEEDED")
         self.assertEqual(result["status"], "completed")
@@ -91,46 +75,47 @@ class ApplicationTests(IdentityTestCase):
         self.assertEqual(self.tools.calls.count("get"), 2)
 
     async def test_revision_reuses_unaffected_query_and_updates_independent_slots(self):
-        first = await self.application.start("revised", {"user_request": "查商品并写文案",
-             "slot_updates": {"product": "Fixture", "region": "US", "budget_max": 50}})
+        self.tools.catalog["p-ca"] = product("p-ca", "Fixture product", "CA")
+        first = await self.application.start("revised", selected("查商品并写文案", product="Fixture", budget_max=50))
         revised = await self.application.revise("revised", {"expected_revision": 0, "user_request": "写口播脚本"})
         self.assertEqual(revised["status"], "awaiting_confirmation")
         self.assertEqual(revised["reusedQueries"], ["query-1"])
-        self.assertEqual(self.tools.calls.count("search"), 1)
+        self.assertEqual(self.tools.calls.count("detail"), 1)
         self.assertEqual(first["slotVersions"], revised["slotVersions"])
         self.assertEqual(revised["revision"], 1)
-        changed = await self.application.revise("revised", {"expected_revision": 1, "slot_updates": {"region": "CA"}})
+        changed = await self.application.revise("revised", {"expected_revision": 1, "slot_updates": {
+            "region": "CA", "product": "Fixture", "product_id": "p-ca"}})
         self.assertEqual(changed["slotVersions"]["region"], first["slotVersions"]["region"] + 1)
         self.assertEqual(changed["slotVersions"]["product"], first["slotVersions"]["product"])
         self.assertEqual(changed["slotValues"]["region"], "CA")
-        self.assertEqual(self.tools.calls.count("search"), 2)
+        self.assertEqual(self.tools.calls.count("detail"), 2)
         with self.assertRaisesRegex(RunConflictError, "revision changed"):
             await self.application.revise("revised", {"expected_revision": 1, "slot_updates": {"region": "GB"}})
-        await self.application.confirm("revised", {"confirmed": True, "quote_id": "q-1"})
+        with self.assertRaises(RunConflictError):
+            await self.application.confirm("revised", {"confirmed": True, "quote_id": "q-1", "expected_revision": 0})
+        await self.application.confirm("revised", {"confirmed": True, "quote_id": changed["quote"]["quoteId"],
+                                                   "expected_revision": changed["revision"]})
         with self.assertRaisesRegex(RunConflictError, "cannot be rewritten"):
             await self.application.revise("revised", {"expected_revision": 2, "slot_updates": {"region": "GB"}})
 
     async def test_product_price_filter_is_not_reused_as_content_production_budget(self):
-        seen = []
-        search = self.tools.search_products
-        async def record(query):
-            seen.append(query)
-            return await search(query)
-        self.tools.search_products = record
-        await self.application.start("price-scope", {"user_request": "查商品",
-             "slot_updates": {"product": "Fixture", "region": "US", "budget_max": 50}})
+        self.tools.search_products = AsyncMock(wraps=self.tools.search_products)
+        self.tools.product_candidates = AsyncMock(wraps=self.tools.product_candidates)
+        first = await self.application.start("price-scope", {"user_request": "查商品，预算50美元",
+            "slot_updates": {"product": "Fixture", "region": "US"}})
+        self.assertEqual(self.tools.search_products.await_args.args[0]["max_price"], 50)
+        self.assertIsNone(first["slotValues"]["budget_max"])
         result = await self.application.revise("price-scope", {"expected_revision": 0, "user_request": "写口播脚本"})
-        self.assertEqual(seen[0]["max_price"], 50)
-        self.assertIsNone(seen[1]["max_price"])
+        self.assertIsNone(self.tools.product_candidates.await_args.args[0][0]["max_price"])
         self.assertEqual(result["reusedQueries"], [])
-        self.assertEqual(result["plan"]["budget_max"], 50)
+        self.assertIsNone(result["plan"]["budget_max"])
+        self.assertFalse(result["quote"])
 
     async def test_budget_edit_keeps_products_selection_and_brief_then_price_edit_reselects(self):
-        self.tools.search_products = AsyncMock(side_effect=lambda q: {"products": [
-            {"id": "basic" if q["max_price"] == 8 else "premium", "title": "灯"}]})
-        self.tools.create_quote = AsyncMock(side_effect=[{"quoteId": f"q-{i}", "amount": 5, "currency": "USD"}
-                                                       for i in range(3)])
-        first = await self.application.start("limits", {"user_request": "查美国灯写口播，商品单价100元，创作预算10美元"})
+        self.tools.catalog.update(premium=product("premium", "灯", price=25), basic=product("basic", "灯", price=8))
+        self.tools.create_quote = AsyncMock(wraps=self.tools.create_quote)
+        first = await self.application.start("limits", selected("查美国灯写口播，商品单价100美元，创作预算10美元",
+                                                                "premium", product="灯"))
         revised = await self.application.revise("limits", {"expected_revision": 0, "user_request": "预算改为20美元"})
         self.assertEqual(revised["products"], first["products"])
         self.assertEqual(revised["confirmationRequest"]["product"], first["confirmationRequest"]["product"])
@@ -144,20 +129,31 @@ class ApplicationTests(IdentityTestCase):
         self.assertIn("quote", revised["invalidated"])
         self.assertEqual(revised["slotVersions"], {**first["slotVersions"], "budget_max": first["slotVersions"]["budget_max"] + 1})
         self.assertEqual(revised["reusedQueries"], ["query-1"])
-        self.tools.search_products.assert_awaited_once()
-        cheaper = await self.application.revise("limits", {"expected_revision": 1,
-            "user_request": "商品价格上限改为9元，创作预算改为30美元", "slot_updates": {"product_max_price": 8}})
-        self.assertEqual(cheaper["slotValues"], {"product": "灯", "region": "US", "product_max_price": 8, "target_language": None, "budget_max": 30})
-        self.assertTrue({"product_results", "selected_product", "quote", "confirmation"} <= set(cheaper["invalidated"]))
-        self.assertEqual(cheaper["slotVersions"]["product_max_price"], first["slotVersions"]["product_max_price"] + 1)
-        self.assertEqual([call.args[0]["max_price"] for call in self.tools.search_products.await_args_list], [100, 8])
+        self.assertEqual(self.tools.calls.count("detail"), 1)
+        over = await self.application.revise("limits", {"expected_revision": 1,
+            "user_request": "商品价格上限改为8美元，创作预算改为30美元"})
+        self.assertEqual(over["status"], "needs_input")
+        self.assertFalse(over["quote"])
+        self.assertEqual(over["slotValues"]["product_id"], "premium")
+        self.assertTrue({"product_results", "selected_product", "quote", "confirmation"} <= set(over["invalidated"]))
+        self.assertEqual(over["slotVersions"]["product_max_price"], first["slotVersions"]["product_max_price"] + 1)
+        cheaper = await self.application.revise("limits", {"expected_revision": 2, "slot_updates": {
+            "product_id": "basic", "product": "灯"}})
+        self.assertEqual(cheaper["slotValues"], {"product": "灯", "product_id": "basic", "region": "US",
+            "product_max_price": 8, "product_currency": "USD", "target_language": None,
+            "budget_max": 30, "budget_currency": "USD"})
+        self.assertEqual(cheaper["requiredSlots"], ["creative_requirements"])
+        self.assertFalse(cheaper["quote"])
+        ready = await self.application.revise("limits", {"expected_revision": 3, "creative_requirements": "日光展示"})
+        self.assertEqual(ready["status"], "awaiting_confirmation")
         self.assertEqual([(c.args[0]["product_id"], c.args[0]["budget_max"]) for c in self.tools.create_quote.await_args_list],
                          [("premium", 10), ("premium", 20), ("basic", 30)])
         with self.assertRaisesRegex(RunConflictError, "stale"):
-            await self.application.confirm("limits", {"quote_id": revised["quote"]["quoteId"], "confirmed": True})
+            await self.application.confirm("limits", {"quote_id": revised["quote"]["quoteId"], "confirmed": True,
+                                                       "expected_revision": 1})
 
     async def test_selection_only_and_explicit_null_remain_independent(self):
-        first = await self.application.start("purchase", {"user_request": "查露营灯，预算50元"})
+        first = await self.application.start("purchase", {"user_request": "推荐美国露营灯，预算50美元"})
         self.assertIsNone(first["slotValues"]["budget_max"])
         revised = await self.application.revise("purchase", {"expected_revision": 0, "slot_updates": {"budget_max": 7}})
         self.assertEqual(revised["slotValues"]["product_max_price"], 50)
@@ -165,7 +161,7 @@ class ApplicationTests(IdentityTestCase):
         cleared = await self.application.revise("purchase", {"expected_revision": 1, "slot_updates": {"product_max_price": None}})
         self.assertIsNone(cleared["plan"]["queries"][0]["max_price"])
         self.assertEqual(cleared["slotValues"]["budget_max"], 7)
-        self.assertEqual(self.tools.calls, ["search", "search"])
+        self.assertEqual(self.tools.calls, ["candidates", "candidates"])
 
     async def test_replanning_a_lookup_does_not_turn_a_later_budget_into_a_price(self):
         await self.application.start("new-lookup", {"user_request": "查美国露营灯"})
@@ -182,7 +178,7 @@ class ApplicationTests(IdentityTestCase):
         self.assertEqual(changed["slotValues"]["budget_max"], 7)
 
     async def test_three_slot_checkpoint_replays_revises_and_resumes_old_confirmation(self):
-        payload = {"user_request": "查美国灯写口播，商品单价30，预算10"}
+        payload = selected("查美国灯写口播，商品单价30美元，预算10", product_currency="USD")
         for action in ("confirm", "revise"):
             with self.subTest(action=action):
                 first = await self.application.start(action, payload)
@@ -199,7 +195,7 @@ class ApplicationTests(IdentityTestCase):
                 self.assertEqual(replay["slotVersions"]["product_max_price"], 0)
                 self.assertNotIn("budget_max", replay["conclusionDependencies"]["selected_product"])
                 if action == "confirm":
-                    done = await self.application.confirm(action, {"quote_id": first["quote"]["quoteId"], "confirmed": True})
+                    done = await self.application.confirm(action, {"quote_id": first["quote"]["quoteId"], "confirmed": True, "expected_revision": 0})
                     self.assertEqual(done["conclusionDependencies"]["content_task"]["product_max_price"], 0)
                 else:
                     edit = await self.application.revise(action, {"expected_revision": 0, "slot_updates": {"budget_max": 12}})
@@ -207,38 +203,51 @@ class ApplicationTests(IdentityTestCase):
                     self.assertEqual(edit["slotVersions"]["product_max_price"], 0)
                     self.assertNotIn("selected_product", edit["invalidated"])
 
-    async def test_old_checkpoint_without_slot_values_can_retry_submission_with_the_saved_key(self):
+    async def test_old_checkpoint_without_product_binding_must_not_submit_until_verified(self):
         run = "old-submission"
-        first = await self.application.start(run, {"user_request": "查美国灯写口播，商品单价30，预算10"})
+        first = await self.application.start(run, selected("查美国灯写口播，商品单价30美元，预算10", product_currency="USD"))
         quote = first["quote"]["quoteId"]
-        submit = AsyncMock(side_effect=[TimeoutError("lost receipt"), {"taskId": "t-1"}])
+        original = self.tools.submit_task
+
+        async def lose_first_request(request, key):
+            if submit.await_count == 1:
+                raise TimeoutError("lost receipt")
+            return await original(request, key)
+
+        submit = AsyncMock(side_effect=lose_first_request)
         with patch.object(self.tools, "submit_task", submit):
             with self.assertRaisesRegex(TimeoutError, "lost receipt"):
-                await self.application.confirm(run, {"quote_id": quote, "confirmed": True})
+                await self.application.confirm(run, {"quote_id": quote, "confirmed": True, "expected_revision": 0})
             graph = self.application._graph(self.tools)
             await graph.aupdate_state(self.application._config(run), {"slot_values": {},
                 "slot_versions": {k: v for k, v in first["slotVersions"].items() if k != "product_max_price"},
                 "conclusion_dependencies": {}}, as_node="confirm_quote")
             retried = await self.application.retry(run)
-        self.assertEqual(retried["slotValues"], first["slotValues"])
-        self.assertEqual(retried["conclusionDependencies"]["content_task"]["product_max_price"], 0)
-        self.assertEqual(submit.await_args_list[0], submit.await_args_list[1])
+        self.assertEqual(retried["status"], "needs_input")
+        self.assertEqual(retried["requiredSlots"], ["product_id"])
+        self.assertFalse(retried["quote"])
+        self.assertFalse(retried["contentTask"])
+        submit.assert_awaited_once()
         self.assertEqual(submit.await_args.args[1], quote)
         self.assertEqual(self.tools.calls.count("confirm"), 1)
 
     async def test_retry_queries_retains_successful_independent_results(self):
-        attempts = {"US": 0, "ID": 0}
-        async def search(query):
-            attempts[query["region"]] += 1
-            if query["region"] == "ID" and attempts["ID"] == 1:
-                raise RuntimeError("controlled failure")
-            return {"products": [{"id": query["region"], "title": "Fixture", "region": query["region"]}]}
-        self.tools.search_products = search
-        first = await self.application.start("failed-query", {"user_request": "查美国和印尼商品"})
+        batches = []
+
+        async def candidates(filters, days):
+            batches.append([q["region"] for q in filters])
+            batch = await FakeTools.product_candidates(self.tools, filters, days)
+            if len(batches) == 1:
+                batch["groups"][1]["filterIndex"] = -1
+            return batch
+
+        self.tools.product_candidates = candidates
+        first = await self.application.start("failed-query", {"user_request": "查美国和印尼的露营灯"})
         self.assertEqual(first["status"], "retryable")
+        self.assertEqual(first["failedQueries"], {"query-2": "TOOL_RESPONSE_INVALID:ValueError"})
         retried = await self.application.retry("failed-query")
         self.assertEqual(retried["status"], "completed")
-        self.assertEqual(attempts, {"US": 1, "ID": 2})
+        self.assertEqual(batches, [["US", "ID"], ["ID"]])
         self.assertEqual(retried["reusedQueries"], ["query-1"])
 
     async def test_confirmation_rejects_a_previous_quote_after_revision(self):
@@ -246,29 +255,29 @@ class ApplicationTests(IdentityTestCase):
         async def quote(request):
             nonlocal count
             count += 1
-            return {"quoteId": f"quote-{count}", "amount": 5}
+            return self.tools.offer(request, f"quote-{count}")
         self.tools.create_quote = quote
-        await self.application.start("stale-quote", {"user_request": "写口播预算 50"})
+        await self.application.start("stale-quote", selected("写口播预算 50"))
         await self.application.revise("stale-quote", {"expected_revision": 0, "slot_updates": {"budget_max": 60}})
         with self.assertRaisesRegex(RunConflictError, "stale or different quote"):
-            await self.application.confirm("stale-quote", {"confirmed": True, "quote_id": "quote-1"})
+            await self.application.confirm("stale-quote", {"confirmed": True, "quote_id": "quote-1", "expected_revision": 0})
         self.assertNotIn("submit", self.tools.calls)
 
     async def test_confirmation_resume_and_repeated_confirmation_are_idempotent(self):
-        started = await self.application.start("run-2", {"user_request": "给我露营灯写口播，预算 50"})
+        started = await self.application.start("run-2", selected("给我露营灯写口播，预算 50"))
         self.assertEqual(started["status"], "awaiting_confirmation")
         self.assertTrue(started["confirmationRequest"])
-        finished = await self.application.confirm("run-2", {"confirmed": True, "quote_id": "q-1"})
-        replay = await self.application.confirm("run-2", {"confirmed": True, "quote_id": "q-1"})
+        finished = await self.application.confirm("run-2", {"confirmed": True, "quote_id": "q-1", "expected_revision": 0})
+        replay = await self.application.confirm("run-2", {"confirmed": True, "quote_id": "q-1", "expected_revision": 0})
         self.assertEqual(finished, replay)
-        self.assertEqual(self.tools.calls, ["search", "quote", "confirm", "submit", "get"])
+        self.assertEqual(self.tools.calls, ["detail", "quote", "confirm", "submit", "get"])
 
     async def test_get_reports_interrupted_checkpoint_without_reopening_external_tools(self):
-        await self.application.start("run-3", {"user_request": "给我露营灯写口播，预算 50"})
+        await self.application.start("run-3", selected("给我露营灯写口播，预算 50"))
         result = await self.application.get("run-3")
         self.assertEqual(result["status"], "awaiting_confirmation")
         self.assertTrue(result["confirmationRequest"])
-        self.assertEqual(self.tools.calls, ["search", "quote"])
+        self.assertEqual(self.tools.calls, ["detail", "quote"])
 
     async def test_concurrent_identical_start_is_serialized_by_run_id(self):
         first, second = await asyncio.gather(
@@ -304,7 +313,8 @@ class ApplicationTests(IdentityTestCase):
         self.assertEqual(result["status"], "completed")
         self.assertEqual(len(entered), 1)
         self.assertEqual(entered, exited)
-        self.assertEqual(self.tools.calls, ["search", "search"])
+        self.assertEqual(self.tools.calls, ["candidates"])
+        self.assertEqual(result["executionBatches"], [["query-1", "query-2"]])
 
     async def test_bi_request_without_mcp_uses_bi_port(self):
         async def disconnected_tools():
@@ -333,9 +343,9 @@ class ApplicationTests(IdentityTestCase):
             return await original_get(task_id)
 
         self.tools.get_task = fail_once
-        await self.application.start("retry-1", {"user_request": "给我露营灯写口播，预算 50"})
+        await self.application.start("retry-1", selected("给我露营灯写口播，预算 50"))
         with self.assertRaisesRegex(RuntimeError, "temporary status failure"):
-            await self.application.confirm("retry-1", {"confirmed": True, "quote_id": "q-1"})
+            await self.application.confirm("retry-1", {"confirmed": True, "quote_id": "q-1", "expected_revision": 0})
         result = await self.application.retry("retry-1")
         self.assertEqual(result["taskStatus"]["status"], "SUCCEEDED")
         self.assertEqual(self.tools.calls.count("submit"), 1)
@@ -354,31 +364,42 @@ class ApplicationTests(IdentityTestCase):
             for backend in ("postgres", "memory"):
                 with self.subTest(backend=backend):
                     self.application.settings = Settings(checkpointer_backend=backend, postgres_checkpointer_uri="postgresql://localhost/test")
-                    self.tools.submit_task = AsyncMock(side_effect=[TimeoutError("submit receipt"), {"taskId": "t-1"}])
-                    self.tools.get_task = AsyncMock(side_effect=[RuntimeError("read status"), {"status": "SUCCEEDED"}])
+                    async def submit(request, key):
+                        if self.tools.submit_task.await_count == 1:
+                            raise TimeoutError("submit receipt")
+                        return await ContentTools.submit_task(self.tools, request, key)
+
+                    async def get_status(task_id):
+                        if self.tools.get_task.await_count == 1:
+                            raise RuntimeError("read status")
+                        return await ContentTools.get_task(self.tools, task_id)
+
+                    self.tools.submit_task = AsyncMock(side_effect=submit)
+                    self.tools.get_task = AsyncMock(side_effect=get_status)
                     modes.clear()
-                    await self.application.start(backend, {"user_request": "查灯写口播，预算10"})
+                    started = await self.application.start(backend, selected("查灯写口播，预算10"))
                     with self.assertRaisesRegex(TimeoutError, "submit receipt"):
-                        await self.application.confirm(backend, {"quote_id": "q-1", "confirmed": True})
+                        await self.application.confirm(backend, {"quote_id": started["quote"]["quoteId"], "confirmed": True, "expected_revision": 0})
                     with self.assertRaisesRegex(RuntimeError, "read status"):
                         await self.application.retry(backend)
                     await self.application.retry(backend)
                     sync = "sync" if backend == "postgres" else None
-                    self.assertEqual(modes, [None, sync, sync, None])
+                    self.assertEqual(modes, [sync, sync, sync, None])
+                    self.assertEqual(self.tools.submit_task.await_args_list[0], self.tools.submit_task.await_args_list[1])
                     modes.clear()
                     with patch.object(self.tools, "search_products", AsyncMock(side_effect=[TimeoutError(), {"products": []}])):
                         lookup = backend + "-lookup"
                         await self.application.start(lookup, {"user_request": "查露营灯"})
                         await self.application.retry(lookup)
-                    self.assertEqual(modes, [None, None])
+                    self.assertEqual(modes, [sync, None])
 
             self.application.settings = Settings(checkpointer_backend="postgres", postgres_checkpointer_uri="postgresql://localhost/test")
-            for run, text, expected in (("plan-lookup", "查灯", [None, None]),
-                                        ("plan-production", "查灯写口播，预算10", [None, None, "sync"])):
+            for run, text, expected in (("plan-lookup", "查灯", ["sync", None]),
+                                        ("plan-production", "查灯写口播，预算10", ["sync", None, "sync"])):
                 modes.clear()
                 with patch.object(self.application.planner, "plan", AsyncMock(side_effect=TimeoutError("planner"))):
                     with self.assertRaisesRegex(TimeoutError, "planner"):
-                        await self.application.start(run, {"user_request": text})
+                        await self.application.start(run, selected(text) if run == "plan-production" else {"user_request": text})
                 result = await self.application.retry(run)
                 self.assertEqual(modes, expected)
                 self.assertEqual(result["status"], "awaiting_confirmation" if run == "plan-production" else "completed")

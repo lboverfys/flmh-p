@@ -134,7 +134,7 @@ class KnowledgePublicationTests(unittest.IsolatedAsyncioTestCase):
             if request.url.path == "/_mget":
                 self.assertEqual(body["docs"], [{"_index": "knowledge-doc-v1", "_id": "parent-v1"}])
                 return httpx.Response(200, json={"docs": [{"_id": "parent-v1", "found": True,
-                    "_source": {"text": "版本一父块", "version": "v1"}}]})
+                    "_source": {"text": "版本一父块", "document_id": "manual", "version": "v1"}}]})
             return httpx.Response(200, json={"succeeded": True})
 
         embedder, reranker = AsyncMock(), AsyncMock()

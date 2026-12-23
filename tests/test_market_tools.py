@@ -40,15 +40,16 @@ class MarketToolsTests(IdentityTestCase):
                 ProductQuery(region="US", **invalid)
 
     async def test_creator_projection_queries_once_preserves_unknown_counts_and_has_no_individual_data(self):
-        history = {"product": {"id": "p-1"}, "metrics": [{"metricVersion": 2, "capturedAt": "2026-11-17T00:00:00Z",
+        history = {"product": {"id": "p-1"}, "metrics": [{"metricVersion": 2, "sourceVersion": 3, "capturedAt": "2026-11-17T00:00:00Z",
                    "source": "LOCAL_FIXTURE", "sourceRef": "row:2", "relatedAuthorCount": None, "sales7d": 150}]}
         with patch.object(JavaGatewayClient, "get_product_history", new_callable=AsyncMock, return_value=history) as fetch:
             _, result = await create_mcp_server(Settings()).call_tool("product_creator_observations", {"product_id": "p-1"})
         fetch.assert_awaited_once_with("p-1", limit=30)
         self.assertEqual(result["scope"], "PRODUCT_RELATED_AUTHOR_COUNTS")
         self.assertEqual(result["metrics"], [{k: v for k, v in history["metrics"][0].items() if k != "sales7d"}])
-        tools = SimpleNamespace(get_creator_observations=AsyncMock(return_value=result))
+        tools = SimpleNamespace(get_creator_observations=AsyncMock(return_value=result),
+                                product_versions=AsyncMock(return_value={"catalog": 4}))
         graph = build_workflow(planner=RuleBasedPlanner(), tools=tools)
-        state = await graph.ainvoke({"user_request": "查 p-1 的关联达人数"}, {"configurable": {"thread_id": "authors"}})
+        state = await graph.ainvoke({"user_request": "查商品 ID: p-1 的关联达人数"}, {"configurable": {"thread_id": "authors"}})
         tools.get_creator_observations.assert_awaited_once_with("p-1")
         self.assertIn("未提供", state["summary"])

@@ -680,7 +680,7 @@ def original_query_terms(text: str, slots: Mapping[str, object], queries: list[P
 
 
 _PREFIX = re.compile(r"^\s*(?:(?:请帮我|请给我|请问|请|帮我|帮忙|给我)\s*)?"
-                     r"(?P<verb>先查|先搜|查询|查找|搜索|查看|看看|比较|对比|分析|推荐|挑选|选品|查|找|搜)?"
+                     r"(?P<verb>(?i:find\s+(?:(?:a|an|the)\s+)?)|先查|先搜|查询|查找|搜索|查看|看看|比较|对比|分析|推荐|挑选|选品|查|找|搜)?"
                      r"\s*(?:一款)?\s*")
 _AFTER_MARKET = re.compile(r"^\s*(?:市场|地区|站点)?\s*(?:的(?!确|士|卢|$))?\s*")
 _TRAILING_REQUEST = re.compile(
