@@ -9,7 +9,7 @@ from typing import Any
 from flmh_agent.domain.models import ContentBrief, RankingSelection
 
 
-RULE_VERSION = "marketing-claims-v3"
+RULE_VERSION = "marketing-claims-v4"
 EVIDENCE_LIMITS = {"id": 256, "documentId": 256, "version": 128, "sourceRef": 2048, "text": 16384, "kind": 32}
 
 
