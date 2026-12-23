@@ -77,6 +77,15 @@ class PlanningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(q.region, q.keyword, q.max_price) for q in scoped.queries],
                          [("US", "露营灯", 10), ("ID", "帐篷", 20)])
 
+    async def test_market_before_selection_verb_keeps_the_quoted_name_and_price_limit(self):
+        slots = {"region": "TH", "product_max_price": 25, "product_currency": "THB"}
+        for text, expected in (("泰国选品“Travel Camera C1”", "Travel Camera C1"),
+                               ("泰国推荐一款「相机」", "相机"), ("泰国“选品助手”", "选品助手")):
+            with self.subTest(text=text):
+                plan = await RuleBasedPlanner().plan(text, slots)
+                self.assertEqual([(q.region, q.keyword, q.max_price, q.currency) for q in plan.queries],
+                                 [("TH", expected, 25, "THB")])
+
     async def test_english_find_only_strips_the_command_and_preserves_quoted_product_names(self):
         planner = RuleBasedPlanner()
         for text, expected in (("Find an LED lamp", "LED lamp"), ('find "Find a Way"', "Find a Way"),

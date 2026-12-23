@@ -728,7 +728,9 @@ def _find_keyword(text: str) -> str | None:
     if leading_market:
         cleaned = _AFTER_MARKET.sub("", cleaned, count=1)
         if not prefix["verb"]:
-            cleaned = re.sub(r"^(?:查找|查询|搜索|查看|查|找|搜)\s*", "", cleaned, count=1)
+            command = _PREFIX.match(cleaned)
+            if command["verb"]:
+                cleaned = cleaned[command.end():]
     elif creation and not prefix["verb"]:
         cleaned = re.sub(r"^(?:为|给)\s*", "", cleaned, count=1)
     if creation and not prefix["verb"]:
